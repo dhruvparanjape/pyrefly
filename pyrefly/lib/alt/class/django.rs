@@ -515,22 +515,31 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let Type::ClassType(field) = &field else {
             return self.heap.mk_any_implicit();
         };
-        // Stub releases name and order a subclass's type parameters differently, but every
-        // field is `Field[_ST, _GT]` at its root, so the read type is that base's second
-        // argument.
-        let Some(base) = self.django_known_base(field, KnownClass::DjangoField) else {
-            return self.heap.mk_any_implicit();
-        };
-        if let [_, get_type] = base.targs().as_slice() {
-            let get_type = self.solver().force(get_type.clone(), self);
-            if !matches!(get_type, Type::Any(AnyStyle::Implicit)) {
-                return get_type;
-            }
+        if let (Some(get_type), _) = self.django_field_base_targs(field) {
+            return get_type;
         }
         // django-stubs releases before 6.1.3 give `Field`'s type parameters no defaults and declare
         // the read type here instead. Remove this fallback when pyrefly stops supporting them.
         self.get_class_member(field.class_object(), &DJANGO_PRIVATE_GET_TYPE)
             .map_or_else(|| self.heap.mk_any_implicit(), |member| member.ty())
+    }
+
+    /// Return the read and assignment type arguments that `field` passes to its `Field[_ST, _GT]`
+    /// root, omitting an implicit `Any`, which the stubs leave when they declare no argument. Stub
+    /// releases name and order a subclass's own type parameters differently, so they are
+    /// identified through this base rather than by name.
+    fn django_field_base_targs(&self, field: &ClassType) -> (Option<Type>, Option<Type>) {
+        let Some(base) = self.django_known_base(field, KnownClass::DjangoField) else {
+            return (None, None);
+        };
+        let [set_type, get_type] = base.targs().as_slice() else {
+            return (None, None);
+        };
+        let declared = |arg: &Type| {
+            Some(self.solver().force(arg.clone(), self))
+                .filter(|arg| !matches!(arg, Type::Any(AnyStyle::Implicit)))
+        };
+        (declared(get_type), declared(set_type))
     }
 
     /// Resolve supported expressions to database values in the receiving row.
@@ -815,27 +824,28 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         set_type: Type,
         infer_arguments: bool,
     ) -> ClassType {
+        // The parameters the generic class passes to its `Field` base are the ones to fill.
+        let (get_param, set_param) =
+            self.django_field_base_targs(&self.as_class_type_unchecked(field.class_object()));
         let mut field = field.clone();
         for (param, arg) in field.targs_mut().iter_paired_mut() {
-            match param.name().as_str() {
-                "_ST" if infer_arguments || matches!(arg, Type::Any(AnyStyle::Implicit)) => {
-                    *arg = set_type.clone();
-                }
-                "_GT" if infer_arguments || matches!(arg, Type::Any(AnyStyle::Implicit)) => {
-                    *arg = get_type.clone();
-                }
-                "_To" | "_Through" if matches!(arg, Type::Any(AnyStyle::Implicit)) => {
-                    if let Type::ClassType(manager) = &get_type
-                        && let [target, through] = manager.targs().as_slice()
-                    {
-                        *arg = if param.name().as_str() == "_To" {
-                            target.clone()
-                        } else {
-                            through.clone()
-                        };
-                    }
-                }
-                _ => {}
+            let param_type = Some(param.clone().to_type(self.heap));
+            let fill = infer_arguments || matches!(arg, Type::Any(AnyStyle::Implicit));
+            let name = param.name().as_str();
+            if fill && param_type == set_param {
+                *arg = set_type.clone();
+            } else if fill && param_type == get_param {
+                *arg = get_type.clone();
+            } else if matches!(name, "_To" | "_Through")
+                && matches!(arg, Type::Any(AnyStyle::Implicit))
+                && let Type::ClassType(manager) = &get_type
+                && let [target, through] = manager.targs().as_slice()
+            {
+                *arg = if name == "_To" {
+                    target.clone()
+                } else {
+                    through.clone()
+                };
             }
         }
         field
@@ -902,15 +912,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 let Type::ClassType(field) = self.solver().force(member.clone(), self) else {
                     unreachable!("forcing a field instance preserves its class type")
                 };
-                let override_type = if !infer_arguments
-                    && field.targs().iter_paired().any(|(param, arg)| {
-                        param.name().as_str() == "_ST"
-                            && !matches!(arg, Type::Any(AnyStyle::Implicit))
-                    }) {
-                    set_type.clone()
-                } else {
-                    get_type.clone()
-                };
+                let override_type =
+                    if !infer_arguments && self.django_field_base_targs(&field).1.is_some() {
+                        set_type.clone()
+                    } else {
+                        get_type.clone()
+                    };
                 let field = self.specialize_django_field_descriptor(
                     &field,
                     get_type.clone(),
@@ -988,16 +995,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     initial_value_expr,
                 )?;
                 // Explicit descriptor arguments take precedence over inferred defaults.
-                for (param, arg) in cls.targs().iter_paired() {
-                    let arg = self.solver().force(arg.clone(), self);
-                    if !matches!(arg, Type::Any(AnyStyle::Implicit)) {
-                        match param.name().as_str() {
-                            "_GT" => get_type = arg,
-                            "_ST" => set_type = arg,
-                            _ => {}
-                        }
-                    }
-                }
+                let (get_arg, set_arg) = self.django_field_base_targs(cls);
+                get_type = get_arg.unwrap_or(get_type);
+                set_type = set_arg.unwrap_or(set_type);
                 Some((get_type, set_type))
             }
             Type::ClassDef(cls) => {
@@ -1867,7 +1867,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Returns the primary key type of the related model.
-    fn get_foreign_key_id_type(&self, class: &Class, class_field: &ClassField) -> Option<Type> {
+    fn get_foreign_key_id_type(&self, class_field: &ClassField) -> Option<Type> {
         let field_type = class_field.ty();
         if !matches!(&field_type, Type::ClassType(field)
             if self.is_foreign_key_like_field(field.class_object()))
@@ -1875,8 +1875,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             return None;
         }
 
-        // Get the related model type from the field
-        let (ty, _) = self.get_django_field_types(&field_type, class, None, None)?;
+        let (ty, _) = self.django_field_instance_types(&field_type)?;
         let (related_cls, is_foreign_key_nullable) = match ty {
             Type::Union(f) => {
                 // Nullable foreign key: extract the class type from the union
@@ -1921,7 +1920,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // to avoid triggering type resolution during synthesis, which can cause cycles.
         for field_name in &django_metadata.foreign_key_like_fields {
             if let Some(class_field) = self.get_field_from_current_class_only(cls, field_name)
-                && let Some(fk_id_type) = self.get_foreign_key_id_type(cls, class_field)
+                && let Some(fk_id_type) = self.get_foreign_key_id_type(class_field)
             {
                 let id_field_name = Name::new(format!("{}_id", field_name));
                 fields.insert(id_field_name, ClassSynthesizedField::new(fk_id_type));
