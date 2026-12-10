@@ -129,6 +129,7 @@ class Contact(models.Model):
     code = models.CharField[str, str](max_length=20)
     permissive: models.CharField[Any, str] = models.CharField(max_length=200)
     literal = models.CharField[str, Literal["fixed"]](max_length=20)
+    loose: models.IntegerField[Any, Any] = models.IntegerField()
 
 def update(contact: Contact) -> None:
     contact.name = "Alice"
@@ -141,6 +142,40 @@ assert_type(Contact.name, _FieldDescriptor[models.CharField[str, str]])
 assert_type(Contact.code, _FieldDescriptor[models.CharField[str, str]])
 assert_type(Contact.permissive, _FieldDescriptor[models.CharField[Any, str]])
 assert_type(Contact().literal, Literal["fixed"])
+assert_type(Contact().loose, Any)
+"#,
+);
+
+// `SerialField` is declared like django-stubs 6.1.3's `AutoField`: renamed type parameters
+// alongside `_pyi_private_get_type`. Explicit arguments must still set its types.
+django_testcase!(
+    test_field_explicit_type_arguments_renamed_parameters,
+    r#"
+from typing import TypeVar, assert_type
+
+from django.db import models
+from django.db.models.fields import _FieldDescriptor
+
+_ST_Serial_contra = TypeVar("_ST_Serial_contra", contravariant=True, default=int | str | None)
+_GT_Serial_co = TypeVar("_GT_Serial_co", covariant=True, default=int)
+
+class SerialField(models.Field[_ST_Serial_contra, _GT_Serial_co]):
+    _pyi_private_set_type: int | str | None
+    _pyi_private_get_type: int
+
+class Ticket(models.Model):
+    annotated: SerialField[bytes, bytes] = SerialField()
+    constructed = SerialField[bytes, bytes]()
+
+def update(ticket: Ticket) -> None:
+    ticket.annotated = b"1"
+    ticket.annotated = 1  # E: not assignable
+    ticket.constructed = b"1"
+    ticket.constructed = 1  # E: not assignable
+
+assert_type(Ticket().annotated, bytes)
+assert_type(Ticket().constructed, bytes)
+assert_type(Ticket.constructed, _FieldDescriptor[SerialField[bytes, bytes]])
 "#,
 );
 
@@ -1085,5 +1120,33 @@ assert_type(GrandChild.records.get(), GrandChild)
 assert_type(GrandChild.objects.get(), GrandChild)
 grandchild = GrandChild()
 grandchild.objects = GrandChild.objects  # E: Cannot set field `objects`
+"#,
+);
+
+// `Field` in django-stubs 6.1.3 defaults its type parameters to `Any`. A field that passes no
+// arguments to it and declares its types the older way must keep them.
+django_testcase!(
+    test_field_private_types_under_defaulted_field_base,
+    r#"
+from datetime import timedelta
+from typing import Any, Generic, TypeVar, assert_type
+
+from django.db import models
+
+_ST = TypeVar("_ST", contravariant=True, default=Any)
+_GT = TypeVar("_GT", covariant=True, default=Any)
+
+class DefaultedField(models.Field[_ST, _GT], Generic[_ST, _GT]): ...
+
+class DurationField(DefaultedField):
+    _pyi_private_get_type: timedelta
+    _pyi_private_set_type: timedelta
+
+class Record(models.Model):
+    duration = DurationField()
+
+record = Record()
+assert_type(record.duration, timedelta)
+record.duration = "nope"  # E: `Literal['nope']` is not assignable to attribute `duration`
 "#,
 );
