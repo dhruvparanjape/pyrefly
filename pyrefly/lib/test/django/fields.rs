@@ -234,7 +234,8 @@ def update(document: Document) -> None:
     assert_type(document.attachment, FieldFile)
     assert_type(document.thumbnail, ImageFieldFile)
     assert_type(document.custom, CustomFieldFile)
-    assert_type(document.typed, CustomFieldFile)
+    # `TypedFileField` does not pass its `_GT` to `Field`, so it is not the read type.
+    assert_type(document.typed, FieldFile)
     assert_type(document.pages, int | None)
 
     document.pdf = None
