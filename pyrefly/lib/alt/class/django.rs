@@ -1018,10 +1018,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     field_name,
                     initial_value_expr,
                 )?;
-                // Explicit descriptor arguments take precedence over inferred defaults.
-                let (get_arg, set_arg) = self.django_field_base_targs(cls);
-                get_type = get_arg.unwrap_or(get_type);
-                set_type = set_arg.unwrap_or(set_type);
+                // Explicit descriptor arguments take precedence over inferred defaults. Only a
+                // field's own type arguments are explicit: without them, its `Field` base holds
+                // what the class declares, which the class's types above already account for.
+                if !cls.targs().is_empty() {
+                    let (get_arg, set_arg) = self.django_field_base_targs(cls);
+                    get_type = get_arg.unwrap_or(get_type);
+                    set_type = set_arg.unwrap_or(set_type);
+                }
                 Some((get_type, set_type))
             }
             Type::ClassDef(cls) => {
