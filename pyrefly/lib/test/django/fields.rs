@@ -1143,3 +1143,31 @@ grandchild = GrandChild()
 grandchild.objects = GrandChild.objects  # E: Cannot set field `objects`
 "#,
 );
+
+// `Field` in django-stubs 6.1.3 defaults its type parameters to `Any`. A field that passes no
+// arguments to it and declares its types the older way must keep them.
+django_testcase!(
+    test_field_private_types_under_defaulted_field_base,
+    r#"
+from datetime import timedelta
+from typing import Any, Generic, TypeVar, assert_type
+
+from django.db import models
+
+_ST = TypeVar("_ST", contravariant=True, default=Any)
+_GT = TypeVar("_GT", covariant=True, default=Any)
+
+class DefaultedField(models.Field[_ST, _GT], Generic[_ST, _GT]): ...
+
+class DurationField(DefaultedField):
+    _pyi_private_get_type: timedelta
+    _pyi_private_set_type: timedelta
+
+class Record(models.Model):
+    duration = DurationField()
+
+record = Record()
+assert_type(record.duration, timedelta)
+record.duration = "nope"  # E: `Literal['nope']` is not assignable to attribute `duration`
+"#,
+);
