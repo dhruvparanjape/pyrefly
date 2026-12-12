@@ -10,8 +10,9 @@
 //!
 //! Each case builds a synthetic Python snippet that stresses one part of the
 //! checker (enum member resolution, enum value access, exhaustiveness, protocol
-//! structural matching, narrowing, gradual-typing calls, type-variable joins,
-//! inferred typed dicts, unions of typed dicts, overload resolution, nested generic
+//! structural matching, type-parameter defaults, narrowing, gradual-typing calls,
+//! type-variable joins, inferred typed dicts, unions of typed dicts, overload
+//! resolution, nested generic
 //! construction, the
 //! Polars/pandas schema-tracking dispatch chain run against non-DataFrame receivers,
 //! and comment-heavy source)
@@ -301,6 +302,46 @@ fn typed_dict_union(members: usize, body: &str) -> String {
     format!(
         "from __future__ import annotations\nfrom typing import Literal, NotRequired, TypedDict, Union\n{classes}\nNode = Union[{names}]\n{body}"
     )
+}
+
+/// A generic class whose six legacy type parameters all have defaults, two of which name other
+/// parameters, two aliases that specialize it with some arguments left to their defaults, and
+/// `functions` functions with parameters of types built from the aliases. With `errors`, each
+/// function assigns six values, of the class and of standard library classes with defaulted
+/// parameters, to `int`, so every error displays types whose trailing arguments equal their
+/// defaults. Otherwise each function passes its parameters to eight functions that take
+/// protocols, which compares and hashes the types.
+fn defaulted_type_params(functions: usize, errors: bool) -> String {
+    let header = "from collections.abc import AsyncGenerator, Collection, Generator, Iterable, Mapping, Sized\n\
+         from contextlib import AbstractContextManager\n\
+         from typing import Generic, TypeVar\n\
+         A = TypeVar(\"A\", default=int)\n\
+         B = TypeVar(\"B\", default=str)\n\
+         C = TypeVar(\"C\", default=bytes)\n\
+         D = TypeVar(\"D\", default=list[A])\n\
+         E = TypeVar(\"E\", default=dict[B, C])\n\
+         F = TypeVar(\"F\", default=None)\n\
+         class Foo(Generic[A, B, C, D, E, F]): ...\n\
+         Bar = Foo[int]\n\
+         Baz = Foo[Foo[int]]\n\
+         def gen() -> Generator[int, None, None]: ...\n\
+         def agen() -> AsyncGenerator[str, None]: ...\n\
+         def cm() -> AbstractContextManager[bytes]: ...\n\
+         def items(x: Iterable[Bar]) -> None: ...\n\
+         def table(x: Mapping[str, Bar]) -> None: ...\n\
+         def size(x: Sized) -> None: ...\n\
+         def coll(x: Collection[Baz]) -> None: ...\n";
+    let body = if errors {
+        "    x: int = a\n    x = b\n    x = c\n    x = gen()\n    x = agen()\n    x = cm()\n"
+    } else {
+        "    items(a)\n    items(b.values())\n    items(d)\n    table(b)\n    size(a)\n    size(b)\n    size(c)\n    coll(c)\n"
+    };
+    let functions = joined(functions, "", |i| {
+        format!(
+            "def f{i}(a: list[Bar], b: dict[str, Bar], c: set[Baz], d: tuple[Bar, ...]) -> None:\n{body}"
+        )
+    });
+    format!("{header}{functions}")
 }
 
 /// `overloads` `@overload` signatures, each with a distinct parameter type, plus
@@ -661,6 +702,29 @@ fn protocol_mismatch(c: &mut Criterion) {
         protocol_binding_mismatch(100, 10),
         10,
     );
+}
+
+/// Reading a type parameter's default or bound must stay cheap: displaying a type compares each
+/// argument with its parameter's default, and hashing a type hashes its parameters' identities.
+fn type_parameter_defaults(c: &mut Criterion) {
+    let mut group = c.benchmark_group("type_parameter_defaults");
+    for (name, errors, expected_errors) in [
+        ("displayed_errors_300", true, 1800),
+        ("protocol_checks_300", false, 0),
+    ] {
+        let code = Arc::new(FileContents::from_source(defaulted_type_params(
+            300, errors,
+        )));
+        assert_eq!(
+            check_module(code.dupe(), "bench", BENCH_FILE),
+            expected_errors,
+            "{name}"
+        );
+        group.bench_function(name, |b| {
+            b.iter(|| check_module(code.dupe(), "bench", BENCH_FILE))
+        });
+    }
+    group.finish();
 }
 
 fn union_narrowing(c: &mut Criterion) {
@@ -1394,6 +1458,7 @@ criterion_group!(
     enum_exhaustiveness,
     disabled_open_match_exhaustiveness_check,
     protocol_mismatch,
+    type_parameter_defaults,
     union_narrowing,
     isinstance_narrowing,
     vararg_call,
