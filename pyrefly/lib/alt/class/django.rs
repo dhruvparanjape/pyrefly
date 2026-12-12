@@ -1059,14 +1059,33 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             None
         };
 
-        let base_type = base_type.or_else(|| {
-            let get_type = self.get_class_member(field, &DJANGO_PRIVATE_GET_TYPE)?.ty();
-            let set_type = self
-                .get_class_member(field, &DJANGO_PRIVATE_SET_TYPE)
-                .map(|field| field.ty())
-                .unwrap_or_else(|| get_type.clone());
-            Some((get_type, set_type))
-        })?;
+        let base_type = base_type
+            .or_else(|| {
+                let (Some(get_type), Some(set_type)) = self.django_field_base_targs(
+                    &self.promote_nontypeddict_silently_to_classtype(field),
+                ) else {
+                    return None;
+                };
+                // A field that passes no arguments to `Field` gets `Any` from its defaults.
+                if get_type.is_any() {
+                    return None;
+                }
+                // `Field.__set__` also accepts the expressions that `_ST` leaves out.
+                let combinable = self.class_def_to_instance_type(
+                    self.try_get_from_export(ModuleName::django_models_expressions(), COMBINABLE)?,
+                );
+                Some((get_type, self.union(set_type, combinable)))
+            })
+            .or_else(|| {
+                // Fields that pass no arguments to `Field`, as in django-stubs releases before
+                // 6.1.3, declare their types here instead.
+                let get_type = self.get_class_member(field, &DJANGO_PRIVATE_GET_TYPE)?.ty();
+                let set_type = self
+                    .get_class_member(field, &DJANGO_PRIVATE_SET_TYPE)
+                    .map(|field| field.ty())
+                    .unwrap_or_else(|| get_type.clone());
+                Some((get_type, set_type))
+            })?;
 
         let (base_get_type, set_type) = base_type;
         let get_type =
