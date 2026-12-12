@@ -451,7 +451,8 @@ class ScoreField(
     Generic[_GT_Score_co, _ST_Score_contra],
 ): ...
 
-class Tally(models.Count):
+class Tally(models.Aggregate):
+    function = "COUNT"
     output_field = ScoreField()
 
 class Book(models.Model):
@@ -462,6 +463,6 @@ for book in Book.objects.annotate(
     tally=Tally("pk"),
 ):
     assert_type(book.wrapped, str)
-    assert_type(book.tally, str)
+    assert_type(book.tally, str | None)
 "#,
 );
