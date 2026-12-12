@@ -179,6 +179,34 @@ assert_type(Ticket.constructed, _FieldDescriptor[SerialField[bytes, bytes]])
 "#,
 );
 
+// Since django-stubs 6.1.3, most fields declare their types only as `Field` type arguments, with
+// defaults, and no longer declare `_pyi_private_get_type`.
+django_testcase!(
+    test_field_types_from_field_base_defaults,
+    r#"
+from typing import TypeVar, assert_type
+
+from django.db import models
+
+_ST_Title_contra = TypeVar("_ST_Title_contra", contravariant=True, default=str | int)
+_GT_Title_co = TypeVar("_GT_Title_co", covariant=True, default=str)
+
+class TitleField(models.Field[_ST_Title_contra, _GT_Title_co]): ...
+
+class Book(models.Model):
+    title = TitleField()
+    subtitle = TitleField(null=True)
+
+def update(book: Book) -> None:
+    book.subtitle = None
+    book.title = None  # E: not assignable
+
+assert_type(Book().title, str)
+assert_type(Book().subtitle, str | None)
+assert_type(Book.objects.aggregate(latest=models.Max("subtitle"))["latest"], str | None)
+"#,
+);
+
 django_testcase!(
     test_field_access_on_class_and_instance,
     r#"
