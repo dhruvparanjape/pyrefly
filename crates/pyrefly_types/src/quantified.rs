@@ -11,6 +11,7 @@ use std::fmt;
 use std::fmt::Display;
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::mem;
 use std::sync::LazyLock;
 
 use dupe::Dupe;
@@ -237,7 +238,7 @@ impl AnchorIndex {
 /// owning definition and index, and `origin` prevents collisions between quantifieds of different
 /// kinds at the same anchor. The module is named by its key, its name and path, because two files
 /// can have the same module name.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuantifiedIdentity {
     pub module: ModuleKey,
     pub anchor: AnchorIndex,
@@ -256,6 +257,23 @@ impl Ord for QuantifiedIdentity {
             .cmp(&other.module)
             .then_with(|| self.anchor.cmp(&other.anchor))
             .then_with(|| self.origin.cmp(&other.origin))
+    }
+}
+
+/// Hashes the module, the anchor and which origin the identity has, with a declared origin
+/// represented by its declaration's id alone: the rest of a `TParamDecl`, its module and what it
+/// writes, is fixed by the declaration. Every type argument hashes its parameter's identity, so
+/// hashing only what tells identities apart keeps hashing a type with type arguments cheap.
+impl Hash for QuantifiedIdentity {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.module.hash(state);
+        self.anchor.hash(state);
+        match &self.origin {
+            QuantifiedOrigin::ScopedLegacy(decl)
+            | QuantifiedOrigin::InferredLegacy(decl)
+            | QuantifiedOrigin::Pep695(decl) => decl.id.hash(state),
+            origin => mem::discriminant(origin).hash(state),
+        }
     }
 }
 
