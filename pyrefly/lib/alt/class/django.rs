@@ -1213,7 +1213,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             };
             constructor
         };
-        let mut base = iter::once(&constructor)
+        let base = iter::once(&constructor)
             .chain(
                 self.get_mro_for_class(constructor.class_object())
                     .ancestors(self.stdlib),
@@ -1222,21 +1222,18 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 base.is(KnownClass::DjangoManager) || base.is(KnownClass::DjangoBaseManager)
             })?
             .clone();
-        let [original_model] = base.targs().as_slice() else {
-            return None;
-        };
         // A class that `from_queryset` returns carries its queryset: `Manager` on itself, which
         // is then also `base`, and a strict subclass on its effective base. A class that
         // inherits from one finds it on `base`. The effective base comes first, because the
         // latest `from_queryset` call sets the queryset that all manager methods use at runtime.
-        let queryset = [constructor.effective_base(), Some(&base)]
+        let from_queryset = [constructor.effective_base(), Some(&base)]
             .into_iter()
             .flatten()
             .find_map(ClassType::django_queryset)
             .cloned();
         // Tentative diagnostics stay local until this path accepts the constructor result.
         let inference_errors = self.error_collector();
-        let Type::ClassType(mut manager) = self.expr_infer(initial_value_expr, &inference_errors)
+        let Type::ClassType(manager) = self.expr_infer(initial_value_expr, &inference_errors)
         else {
             return None;
         };
@@ -1245,29 +1242,59 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
         errors.extend(inference_errors);
         let model = self.heap.mk_self_type(self.as_class_type_unchecked(model));
-        // The model parameter can occur at any position in a custom manager's parameters.
-        // Preserve other arguments inferred from the constructor.
-        let model_parameter = manager.tparams().iter().position(
-            |parameter| matches!(original_model, Type::Quantified(q) if q.as_ref() == parameter),
-        );
-        if let Some(index) = model_parameter {
-            manager.targs_mut().as_mut()[index] = model.clone();
+        // `base` is `Manager[_T_co, _QS_co]`, or `Manager[_T]` before django-stubs 6.1.3, written in
+        // the manager class's own type parameters. Binding substitutes the model and the
+        // queryset for the parameters that `base` names them by, keeping every other argument.
+        let declared_queryset = base
+            .targs()
+            .as_slice()
+            .get(1)
+            .map(|declared| manager.substitution().substitute_into(declared.clone()));
+        let queryset = from_queryset
+            .clone()
+            .or(match declared_queryset {
+                Some(Type::ClassType(declared)) => Some(declared),
+                _ => None,
+            })
+            .and_then(|queryset| self.bind_django_queryset_to_model(queryset, &model))
+            .map(|queryset| self.heap.mk_class_type(queryset));
+        let mut arguments: SmallMap<&Quantified, &Type> = manager
+            .tparams()
+            .iter()
+            .zip(manager.targs().as_slice())
+            .collect();
+        for (parameter, value) in base
+            .targs()
+            .as_slice()
+            .iter()
+            .zip([Some(&model), queryset.as_ref()])
+        {
+            if let (Type::Quantified(parameter), Some(value)) = (parameter, value) {
+                arguments.insert(parameter.as_ref(), value);
+            }
         }
-        base.targs_mut().as_mut()[0] = model.clone();
-        if let Some(queryset) = &queryset {
-            // Only `Manager` carries a queryset, so `base` is `Manager` here.
-            base = base.with_django_queryset(
-                self.bind_django_queryset_to_model(queryset.clone(), &model)?,
-            );
-        }
-        let manager = if model_parameter.is_some() && queryset.is_none() {
-            manager
-        } else {
-            // Bare and concretely bound subclasses cannot express rebinding in their arguments,
-            // and no subclass can express a queryset in them.
-            manager.with_django_base(base)
+        let Type::ClassType(bound) = self
+            .heap
+            .mk_class_type(self.as_class_type_unchecked(manager.class_object()))
+            .subst(&arguments)
+        else {
+            unreachable!("substituting into a class type preserves it")
         };
-        Some(self.heap.mk_class_type(manager))
+        // The effective base carries the model and queryset that a manager's own arguments cannot
+        // express: a subclass can name its model concretely, such as `Manager["Base"]`, and no
+        // subclass names a queryset that `from_queryset` gives it.
+        let mut base = base.clone();
+        let targs = base.targs_mut().as_mut();
+        targs[0] = model.clone();
+        if let (Some(arg), Some(queryset)) = (targs.get_mut(1), &queryset) {
+            *arg = queryset.clone();
+        }
+        if let Some(from_queryset) = from_queryset {
+            // Only `Manager` carries a queryset, so `base` is `Manager` here.
+            base = base
+                .with_django_queryset(self.bind_django_queryset_to_model(from_queryset, &model)?);
+        }
+        Some(self.heap.mk_class_type(bound.with_django_base(base)))
     }
 
     /// Record the queryset on the manager class that `from_queryset` returns, so that its
@@ -1378,11 +1405,23 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 | DjangoSpecialization::Field { .. }
                 | DjangoSpecialization::Expression { .. },
             ) => None,
-            None => self
-                .django_known_base(cls, KnownClass::DjangoManager)?
-                .django_queryset()
-                .cloned(),
+            None => self.django_manager_base(cls)?.django_queryset().cloned(),
         }
+    }
+
+    /// Return `cls`'s `Manager` base, carrying the queryset whose methods it forwards: one that
+    /// `from_queryset` recorded, or else a `QuerySet` subclass that the base's `_QS_co` argument
+    /// names. django-stubs releases before 6.1.3 have no `_QS_co` parameter.
+    fn django_manager_base(&self, cls: &ClassType) -> Option<ClassType> {
+        let base = self.django_known_base(cls, KnownClass::DjangoManager)?;
+        Some(match base.targs().as_slice() {
+            [_, Type::ClassType(queryset)]
+                if base.django_queryset().is_none() && !queryset.is(KnownClass::DjangoQuerySet) =>
+            {
+                base.clone().with_django_queryset(queryset.clone())
+            }
+            _ => base,
+        })
     }
 
     /// Find a queryset method on an instance of a class that inherits from a manager class that
@@ -1401,8 +1440,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         {
             return None;
         }
-        let base = self.django_known_base(cls, KnownClass::DjangoManager)?;
-        self.get_django_instance_attribute(&base, name)
+        self.get_django_instance_attribute(&self.django_manager_base(cls)?, name)
     }
 
     /// Resolve generated members through the same path as ordinary instance members.
@@ -1517,9 +1555,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             DjangoSpecialization::Queryset(queryset) => {
                 // A manager that no model receives binds its queryset to its own model argument.
                 // A model's manager already has a queryset bound to that model.
-                let [model] = cls.targs().as_slice() else {
-                    return None;
-                };
+                let model = cls.targs().as_slice().first()?;
                 let queryset = &self.bind_django_queryset_to_model(queryset.clone(), model)?;
                 let manager_member =
                     self.get_class_member_with_defining_class(cls.class_object(), name);
