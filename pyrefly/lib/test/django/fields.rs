@@ -207,6 +207,42 @@ assert_type(Book.objects.aggregate(latest=models.Max("subtitle"))["latest"], str
 "#,
 );
 
+// https://github.com/pyrefly-org/pyrefly/issues/5907
+// A file field reads as a file object on an instance, even when `null=True` and the database
+// holds `NULL`, while queries see the stored path. django-stubs 6.1.3 declares the first in
+// `__get__` and the second as `_GT`.
+django_testcase!(
+    test_field_instance_read_from_descriptor,
+    r#"
+from typing import Any, Self, TypeVar, assert_type, overload
+
+from django.db import models
+
+_ST_File_contra = TypeVar("_ST_File_contra", contravariant=True, default=str | None)
+_GT_File_co = TypeVar("_GT_File_co", covariant=True, default=str)
+
+class StoredFile: ...
+
+class AttachmentField(models.Field[_ST_File_contra, _GT_File_co]):
+    @overload
+    def __get__(self, instance: None, owner: Any) -> Self: ...  # E: inconsistent manner
+    @overload
+    def __get__(self, instance: models.Model, owner: Any) -> StoredFile: ...
+    @overload
+    def __get__(self, instance: Any, owner: Any) -> Self: ...
+    def __get__(self, instance: Any, owner: Any) -> Any:
+        raise NotImplementedError
+
+class Doc(models.Model):
+    pdf = AttachmentField()
+    optional_pdf = AttachmentField(null=True)
+
+assert_type(Doc().pdf, StoredFile)
+assert_type(Doc().optional_pdf, StoredFile)
+assert_type(Doc.objects.aggregate(latest=models.Max("optional_pdf"))["latest"], str | None)
+"#,
+);
+
 django_testcase!(
     test_field_access_on_class_and_instance,
     r#"
