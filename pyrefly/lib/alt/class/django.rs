@@ -1408,15 +1408,20 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             } => {
                 if name == &dunder::GET {
                     if let Some(field) = self.get_class_member(cls.class_object(), name) {
+                        // The stub's `__get__` declares what a model instance reads. Facts the
+                        // stub cannot express, such as `null=True` or the target's primary key
+                        // type on a many-to-many manager, narrow that type and so replace it.
                         let mut attr =
                             self.as_instance_attribute(name, &field, &Instance::of_class(cls));
                         if let ClassAttribute::ReadWrite { read_type, .. } = &mut attr {
                             read_type.transform_toplevel_callable_signatures(|signature, _| {
-                            if matches!(signature.get_positional_param(1), Some(Type::ClassType(instance))
-                                if instance.is(KnownClass::DjangoModel)) {
-                                signature.ret = get_type.clone();
-                            }
-                        });
+                                if matches!(signature.get_positional_param(1), Some(Type::ClassType(instance))
+                                    if instance.is(KnownClass::DjangoModel))
+                                    && self.is_subset_eq(get_type, &signature.ret)
+                                {
+                                    signature.ret = get_type.clone();
+                                }
+                            });
                         }
                         return Some(attr);
                     }
