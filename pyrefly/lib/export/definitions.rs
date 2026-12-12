@@ -25,6 +25,7 @@ use ruff_python_ast::ExprCall;
 use ruff_python_ast::ExprContext;
 use ruff_python_ast::ExprDictComp;
 use ruff_python_ast::ExprGenerator;
+use ruff_python_ast::ExprLambda;
 use ruff_python_ast::ExprListComp;
 use ruff_python_ast::ExprName;
 use ruff_python_ast::ExprSetComp;
@@ -907,6 +908,9 @@ impl DefinitionsBuilder {
                 }
             }
             Stmt::AnnAssign(x) => {
+                // The binder binds the annotation here, but it is not evaluated in a function, so
+                // only the names it assigns count.
+                self.walrus_targets_in_expr(&x.annotation);
                 if let Some(value) = &x.value {
                     self.named_in_expr(value);
                 }
@@ -973,6 +977,7 @@ impl DefinitionsBuilder {
                 }
             }
             Stmt::AugAssign(x) => {
+                self.named_in_expr(&x.target);
                 self.named_in_expr(&x.value);
                 if DunderAllEntry::is_all(&x.target) && x.op == Operator::Add {
                     match DunderAllEntry::as_list(&x.value) {
@@ -1152,6 +1157,9 @@ impl DefinitionsBuilder {
                 self.named_in_expr(&x.subject);
                 for x in &x.cases {
                     self.pattern(&x.pattern);
+                    if let Some(guard) = &x.guard {
+                        self.named_in_expr(guard);
+                    }
                 }
             }
             Stmt::Try(x) => {
@@ -1175,8 +1183,18 @@ impl DefinitionsBuilder {
                 }
             }
             Stmt::If(x) => {
-                self.named_in_expr(&x.test);
                 let sys_info = self.sys_info;
+                // The binder binds each test up to the first one that this configuration makes
+                // true, after which no clause is reached.
+                for (_, test, _) in Ast::if_branches(x) {
+                    let Some(test) = test else {
+                        break;
+                    };
+                    self.named_in_expr(test);
+                    if sys_info.evaluate_bool(test) == Some(true) {
+                        break;
+                    }
+                }
                 // Suites before the first test of the environment are chosen the same way under
                 // every configuration, so only that test's suite and later ones are chosen by it.
                 let environment_start = Ast::if_branches(x)
@@ -1273,8 +1291,14 @@ impl DefinitionsBuilder {
                 }
             }
             // A lambda defines a separate scope: walrus operators inside it are scoped to the
-            // lambda, and it reads the names it does not bind from this scope.
-            Expr::Lambda(..) => self.nested_scope_reads(x, &SmallSet::new()),
+            // lambda, and it reads the names it does not bind from this scope. Its defaults are
+            // evaluated here, so a walrus in one of them assigns here.
+            Expr::Lambda(lambda) => {
+                for default in lambda_defaults(lambda) {
+                    self.walrus_targets_in_expr(default);
+                }
+                self.nested_scope_reads(x, &SmallSet::new());
+            }
             // Per PEP 572, walrus operators inside comprehensions assign to the enclosing scope,
             // not the comprehension scope. A comprehension reads the names it does not bind from
             // this scope.
@@ -1298,14 +1322,11 @@ impl DefinitionsBuilder {
             }
             Expr::Lambda(lambda) => {
                 let mut inner = bound.clone();
+                // Defaults are evaluated where the lambda is.
+                for default in lambda_defaults(lambda) {
+                    self.nested_scope_reads(default, bound);
+                }
                 if let Some(parameters) = &lambda.parameters {
-                    // Defaults are evaluated where the lambda is.
-                    for default in parameters
-                        .iter_non_variadic_params()
-                        .filter_map(|param| param.default.as_deref())
-                    {
-                        self.nested_scope_reads(default, bound);
-                    }
                     inner.extend(parameters.iter().map(|param| param.name().id.clone()));
                 }
                 self.nested_scope_reads(&lambda.body, &inner);
@@ -1362,9 +1383,13 @@ impl DefinitionsBuilder {
                 self.expr_lvalue(&expr_named.target);
                 self.walrus_targets_in_expr(&expr_named.value);
             }
-            // Stop at lambdas — walrus inside lambda-in-comprehension is
-            // scoped to the lambda.
-            Expr::Lambda(..) => {}
+            // A walrus in a lambda's body is scoped to the lambda, and one in its defaults assigns
+            // where the lambda is.
+            Expr::Lambda(lambda) => {
+                for default in lambda_defaults(lambda) {
+                    self.walrus_targets_in_expr(default);
+                }
+            }
             Expr::If(x) => {
                 self.walrus_targets_in_expr(&x.test);
                 let sys_info = self.sys_info;
@@ -1375,6 +1400,15 @@ impl DefinitionsBuilder {
             _ => x.recurse(&mut |x| self.walrus_targets_in_expr(x)),
         }
     }
+}
+
+/// The default values of a lambda's parameters, which are evaluated where the lambda is.
+fn lambda_defaults(lambda: &ExprLambda) -> impl Iterator<Item = &Expr> {
+    lambda
+        .parameters
+        .iter()
+        .flat_map(|parameters| parameters.iter_non_variadic_params())
+        .filter_map(|param| param.default.as_deref())
 }
 
 #[cfg(test)]
@@ -1572,6 +1606,13 @@ assert (x9 := 42), (x10 := "oops")
 def foo(): pass
 @decorator(x13 := 42)
 class Foo: pass
+if y: pass
+elif (x14 := 42): pass
+match y:
+    case int() if (x15 := 42): pass
+y[(x16 := 42)] += 1
+w: (x17 := int) = 1
+lambda a=(x18 := 42), b=(lambda c=(x19 := 42): c): a
 # Named expressions inside type aliases and lambdas should not appear in definitions.
 type y = (x11 := int)
 lambda x: (z2 := 42)
@@ -1586,9 +1627,23 @@ lambda x: (z2 := 42)
             &defs,
             &[
                 "x0", "y", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x12",
-                "foo", "x13", "Foo", "z",
+                "foo", "x13", "Foo", "x14", "x15", "x16", "x17", "w", "x18", "x19", "z",
             ],
         );
+    }
+
+    #[test]
+    fn test_walrus_in_test_after_one_always_true() {
+        // No clause after a test that is always true runs, so its test is never evaluated.
+        let defs = calculate_unranged_definitions_with_defaults(
+            r#"
+import sys
+if (x0 := sys.platform) == "linux": pass
+elif sys.version_info >= (3, 0): pass
+elif (x1 := 42): pass
+"#,
+        );
+        assert_definition_names(&defs, &["sys", "x0"]);
     }
 
     #[test]

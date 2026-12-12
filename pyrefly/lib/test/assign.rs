@@ -801,6 +801,40 @@ assert_type(x, Literal[True])
     "#,
 );
 
+// A walrus anywhere in a statement that the binder binds in the scope defines its target there:
+// in every test of an `if` statement, in a `case` guard, in an augmented assignment's target, in
+// an annotation, and in a lambda's defaults. A read before any of them sees all of them.
+testcase!(
+    test_walrus_definitions_seen_by_read_before_them,
+    r#"
+from typing import Literal, assert_type
+
+def check() -> bool: ...
+
+def f(flag: bool, subject: object, items: dict[int, int]) -> None:
+    assert_type(a, bool | Literal[2])  # E: `a` is uninitialized
+    assert_type(b, bool | Literal[2])  # E: `b` is uninitialized
+    assert_type(c, bool | Literal[2])  # E: `c` is uninitialized
+    assert_type(d, type[int] | Literal[2])  # E: `d` is uninitialized
+    assert_type(e, bool | Literal[2])  # E: `e` is uninitialized
+    if flag:
+        pass
+    elif (a := check()):
+        pass
+    match subject:
+        case int() if (b := check()):
+            pass
+    items[(c := check())] += 1
+    value: (d := int) = 1
+    callback = lambda x=(lambda y=(e := check()): y): x
+    a = 2
+    b = 2
+    c = 2
+    d = 2
+    e = 2
+"#,
+);
+
 testcase!(
     test_walrus_use_value,
     r#"

@@ -425,6 +425,35 @@ assert_type(y, X)
 "#,
 );
 
+// A module exports a name that a walrus in a later test of an `if` statement, or in a `case`
+// guard, assigns.
+testcase!(
+    test_import_walrus_target_of_elif_test_and_case_guard,
+    TestEnv::one(
+        "foo",
+        r#"
+def flag() -> bool: ...
+def count() -> int: ...
+def label() -> str: ...
+if flag():
+    pass
+elif (x := count()):
+    pass
+match flag():
+    case True if (y := label()):
+        pass
+    case _:
+        pass
+"#,
+    ),
+    r#"
+from typing import assert_type
+from foo import x, y
+assert_type(x, int)
+assert_type(y, str)
+"#,
+);
+
 testcase!(
     test_imports_star_dunder,
     TestEnv::one("foo", "def __derp__() -> int: ..."),

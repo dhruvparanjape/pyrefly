@@ -1771,6 +1771,28 @@ def f(x: int | None, e: type[Exception] | None) -> None:
 "#,
 );
 
+// A nested function that reads a name only in a later test of an `if` statement, in a `case`
+// guard or in an augmented assignment's target sees the same narrowed value as a direct read.
+testcase!(
+    test_narrow_capture_read_in_later_test_guard_or_augmented_target,
+    r#"
+from typing_extensions import assert_type
+def f(x: int | None) -> None:
+    if x is not None:
+        def by_later_test(flag: bool) -> None:
+            if flag:
+                pass
+            elif assert_type(x, int):
+                pass
+        def by_guard(subject: object) -> None:
+            match subject:
+                case str() if assert_type(x, int):
+                    pass
+        def by_augmented_target(items: dict[int, int]) -> None:
+            items[assert_type(x, int)] += 1
+"#,
+);
+
 // #1804: x is reassigned so the narrow does NOT propagate
 testcase!(
     test_narrow_capture_reassigned_after,
