@@ -19,8 +19,8 @@ class Author(models.Model): ...
 class Book(models.Model):
     authors = models.ManyToManyField(to="Author", related_name="books")
 
-assert_type(Book().authors, ManyRelatedManager[Author, models.Model])
-assert_type(Author().books, ManyRelatedManager[Book, models.Model])
+assert_type(Book().authors, ManyRelatedManager[Author])
+assert_type(Author().books, ManyRelatedManager[Book])
 "#,
 );
 
@@ -40,7 +40,7 @@ class Book(models.Model):
     authors = models.ManyToManyField(Author, related_name='books')
 
 book = Book()
-assert_type(book.authors, ManyRelatedManager[Author, models.Model])
+assert_type(book.authors, ManyRelatedManager[Author])
 assert_type(book.authors.all(), QuerySet[Author, Author]) 
 
 assert_type(book.authors.filter(name="Bob"), QuerySet[Author, Author])
