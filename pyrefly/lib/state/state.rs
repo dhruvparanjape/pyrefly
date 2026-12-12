@@ -45,6 +45,7 @@ use pyrefly_config::environment::environment::PythonEnvironment;
 use pyrefly_config::error::ErrorDisplayConfig;
 use pyrefly_config::finder::ConfigError;
 use pyrefly_config::finder::ConfigFinder;
+use pyrefly_graph::index::Idx;
 use pyrefly_python::ast::Ast;
 use pyrefly_python::module::Module;
 use pyrefly_python::module_key::ExactModuleKey;
@@ -2583,26 +2584,45 @@ impl<'a> Transaction<'a> {
         BindingTable: TableKeyed<K, Value = BindingEntry<K>>,
         SolutionsTable: TableKeyed<K, Value = SolutionsEntry<K>>,
     {
+        self.lookup_answer_and_idx(module_data, key, thread_state, answer_scope)
+            .map(|(answer, _)| answer)
+    }
+
+    /// Like `lookup_answer`, and also the index of the key's binding, unless the module's
+    /// answers have been evicted, so that its solutions hold the answer.
+    fn lookup_answer_and_idx<'answer, 'b, K: Solve<TransactionHandle<'b>> + Exported>(
+        &'b self,
+        module_data: &'b ArcId<ModuleDataMut>,
+        key: &K,
+        thread_state: &'answer ThreadState,
+        answer_scope: &'answer AnswerScope,
+    ) -> Option<(&'answer <K as Keyed>::Answer, Option<Idx<K>>)>
+    where
+        AnswerTable: TableKeyed<K, Value = AnswerEntry<K>>,
+        BindingTable: TableKeyed<K, Value = BindingEntry<K>>,
+        SolutionsTable: TableKeyed<K, Value = SolutionsEntry<K>>,
+    {
         let key = Hashed::new(key);
         let answers = match self.retain_answers(module_data, answer_scope) {
             AnswerProvider::Answers(answers) => answers,
-            AnswerProvider::Solutions(solutions) => return solutions.get_hashed_opt(key),
+            AnswerProvider::Solutions(solutions) => {
+                return solutions.get_hashed_opt(key).map(|answer| (answer, None));
+            }
         };
         let bindings = answers.bindings();
 
         // Fast path: check if the answer is already computed in the
         // result slot. This avoids constructing
         // a TransactionHandle when the value is cached.
-        if let Some(idx) = bindings.key_to_idx_hashed_opt(key)
-            && let Some(v) = answers.get_idx(idx)
-        {
-            return Some(v);
+        let idx = bindings.key_to_idx_hashed_opt(key)?;
+        if let Some(v) = answers.get_idx(idx) {
+            return Some((v, Some(idx)));
         }
 
         // Slow path: need full solve_exported_key for computation.
         let stdlib = self.get_stdlib(&module_data.handle);
         let lookup = self.lookup(module_data);
-        answers.solve_exported_key(
+        let answer = answers.solve_exported_key(
             &lookup,
             &lookup,
             answers.errors(),
@@ -2611,7 +2631,8 @@ impl<'a> Transaction<'a> {
             key,
             thread_state,
             answer_scope,
-        )
+        )?;
+        Some((answer, Some(idx)))
     }
 
     fn memory_lookup<'b>(&'b self) -> MemoryFilesLookup<'b> {
@@ -4075,6 +4096,25 @@ impl<'a> TransactionHandle<'a> {
         BindingTable: TableKeyed<K, Value = BindingEntry<K>>,
         SolutionsTable: TableKeyed<K, Value = SolutionsEntry<K>>,
     {
+        self.get_with_dep_and_calc_id(module, k, dep, thread_state, answer_scope)
+            .map(|(answer, _)| answer)
+    }
+
+    /// Like `get_with_dep`, and also the calculation of `k` in `module` (see
+    /// `LookupAnswer::get_with_calc_id`).
+    fn get_with_dep_and_calc_id<'answer, K: Solve<Self> + Exported>(
+        &self,
+        module: LookupModule,
+        k: &K,
+        dep: impl FnOnce() -> ModuleDep,
+        thread_state: &'answer ThreadState,
+        answer_scope: &'answer AnswerScope,
+    ) -> Option<(&'answer K::Answer, Option<CalcId>)>
+    where
+        AnswerTable: TableKeyed<K, Value = AnswerEntry<K>>,
+        BindingTable: TableKeyed<K, Value = BindingEntry<K>>,
+        SolutionsTable: TableKeyed<K, Value = SolutionsEntry<K>>,
+    {
         let module_data = match module {
             LookupModule::Exact(key) => self.exact_module(key, dep),
             // The unwrap is safe because we must have said there were no exports,
@@ -4091,7 +4131,11 @@ impl<'a> TransactionHandle<'a> {
         );
         let res = self
             .transaction
-            .lookup_answer(module_data, k, thread_state, answer_scope);
+            .lookup_answer_and_idx(module_data, k, thread_state, answer_scope)
+            .map(|(answer, idx)| {
+                let calc = idx.map(|idx| CalcId(module_data.handle.dupe(), K::to_anyidx(idx)));
+                (answer, calc)
+            });
         if res.is_none() {
             let msg = format!(
                 "LookupAnswer::get failed to find key, {} {k:?} (concurrent changes?)",
@@ -4459,6 +4503,27 @@ impl<'a> LookupAnswer for TransactionHandle<'a> {
         )
     }
 
+    fn get_with_calc_id<'answer, K: Solve<Self> + Exported>(
+        &self,
+        module: LookupModule,
+        k: &K,
+        thread_state: &'answer ThreadState,
+        answer_scope: &'answer AnswerScope,
+    ) -> Option<(&'answer K::Answer, Option<CalcId>)>
+    where
+        AnswerTable: TableKeyed<K, Value = AnswerEntry<K>>,
+        BindingTable: TableKeyed<K, Value = BindingEntry<K>>,
+        SolutionsTable: TableKeyed<K, Value = SolutionsEntry<K>>,
+    {
+        self.get_with_dep_and_calc_id(
+            module,
+            k,
+            || ModuleDep::Key(k.to_anykey()),
+            thread_state,
+            answer_scope,
+        )
+    }
+
     fn solve_idx_erased(
         &self,
         calc_id: &CalcId,
@@ -4528,23 +4593,6 @@ impl<'a> LookupAnswer for TransactionHandle<'a> {
             TargetAnswers::Available { answers, .. } => Some(answers),
             TargetAnswers::ModuleNotFound | TargetAnswers::Evicted => None,
         }
-    }
-
-    fn calc_id<K: Keyed + Exported>(&self, module: LookupModule, k: &K) -> Option<CalcId>
-    where
-        BindingTable: TableKeyed<K, Value = BindingEntry<K>>,
-    {
-        let dep = || ModuleDep::Key(k.to_anykey());
-        let module_data = match module {
-            LookupModule::Exact(key) => self.exact_module(key, dep),
-            LookupModule::Import(name) => self.import_module(name, dep).finding()?,
-        };
-        let idx = module_data
-            .state
-            .get_answers()?
-            .bindings()
-            .key_to_idx_hashed_opt(Hashed::new(k))?;
-        Some(CalcId(module_data.handle.dupe(), K::to_anyidx(idx)))
     }
 
     fn get_class_fields(&self, cls: &Class) -> Option<&ClassFields> {

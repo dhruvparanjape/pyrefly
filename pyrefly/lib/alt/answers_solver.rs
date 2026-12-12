@@ -2333,22 +2333,20 @@ impl<Ans: LookupAnswer> TypeEnv for AnswersSolver<'_, '_, Ans> {
     /// May solve the declaration's default on demand. A default read while it is being computed
     /// is treated as absent.
     fn declared_default<'a>(&'a self, decl: &'a TParamDecl) -> Option<&'a Type> {
-        let module = LookupModule::Exact(decl.module);
-        let key = KeyTParamDefault(decl.id);
-        let default = self.get_from_module(module, &key);
+        let (default, calc) = self.get_from_module_with_calc_id(
+            LookupModule::Exact(decl.module),
+            &KeyTParamDefault(decl.id),
+        )?;
         // A default that is being computed, because it is on the stack or a member of an SCC
         // being solved, refers back to itself, directly (`class Foo[T = "Foo"]`) or through other
         // defaults. Using its placeholder or its previous answer would nest it one level deeper
         // on every fixpoint iteration, so the reference uses the gradual form of the parameter
         // instead. The default is read first, so that the cycle is recorded and every member of
         // it makes the same choice regardless of solve order.
-        if self
-            .calc_id(module, &key)
-            .is_some_and(|calc| self.stack().is_active(&calc))
-        {
+        if calc.is_some_and(|calc| self.stack().is_active(&calc)) {
             return None;
         }
-        default
+        Some(default)
     }
 
     /// May solve the declaration's variance on demand.
@@ -4011,18 +4009,28 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    /// The calculation of `k` in `module` (see `LookupAnswer::calc_id`).
-    fn calc_id<K: Keyed + Exported>(&self, module: LookupModule, k: &K) -> Option<CalcId>
+    /// Like `get_from_module`, and also the calculation of `k` in `module` (see
+    /// `LookupAnswer::get_with_calc_id`).
+    fn get_from_module_with_calc_id<K: Solve<Ans> + Exported>(
+        &self,
+        module: LookupModule,
+        k: &K,
+    ) -> Option<(&'answer K::Answer, Option<CalcId>)>
     where
+        AnswerTable: TableKeyed<K, Value = AnswerEntry<K>>,
         BindingTable: TableKeyed<K, Value = BindingEntry<K>>,
+        SolutionsTable: TableKeyed<K, Value = SolutionsEntry<K>>,
     {
         if let LookupModule::Exact(key) = module
             && key.exact() == self.module().key().exact()
         {
+            // As in `get_from_module`, the key can be missing from our own bindings.
             let idx = self.bindings().key_to_idx_hashed_opt(Hashed::new(k))?;
-            Some(CalcId(self.answers.handle().dupe(), K::to_anyidx(idx)))
+            let calc = CalcId(self.answers.handle().dupe(), K::to_anyidx(idx));
+            Some((self.get_idx(idx), Some(calc)))
         } else {
-            self.answers.calc_id(module, k)
+            self.answers
+                .get_with_calc_id(module, k, self.thread_state, self.answer_scope)
         }
     }
 

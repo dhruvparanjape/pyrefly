@@ -1484,6 +1484,21 @@ pub(crate) trait LookupAnswer: Sized {
         BindingTable: TableKeyed<K, Value = BindingEntry<K>>,
         SolutionsTable: TableKeyed<K, Value = SolutionsEntry<K>>;
 
+    /// Like `get`, and also the calculation of `k` in `module`, so that a caller that asks whether
+    /// the calculation is active looks the module and the key up once. The calculation is `None`
+    /// if the module's answers have been evicted.
+    fn get_with_calc_id<'answer, K: Solve<Self> + Exported>(
+        &self,
+        module: LookupModule,
+        k: &K,
+        stack: &'answer ThreadState,
+        answer_scope: &'answer AnswerScope,
+    ) -> Option<(&'answer K::Answer, Option<CalcId>)>
+    where
+        AnswerTable: TableKeyed<K, Value = AnswerEntry<K>>,
+        BindingTable: TableKeyed<K, Value = BindingEntry<K>>,
+        SolutionsTable: TableKeyed<K, Value = SolutionsEntry<K>>;
+
     /// Drive a cross-module iteration member by calling `get_idx` in the
     /// target module's context.
     ///
@@ -1528,12 +1543,6 @@ pub(crate) trait LookupAnswer: Sized {
     fn answers_in_module(&self, _calc_id: &CalcId) -> Option<Arc<Answers>> {
         None
     }
-
-    /// The calculation of `k` in `module`: the module's handle and the index of `k`'s binding
-    /// there. `None` if the module's bindings are unavailable or have no binding for `k`.
-    fn calc_id<K: Keyed + Exported>(&self, module: LookupModule, k: &K) -> Option<CalcId>
-    where
-        BindingTable: TableKeyed<K, Value = BindingEntry<K>>;
 
     /// Look up the class fields for a class, which may be defined in another
     /// module. The fields are populated during the binding phase and can be
