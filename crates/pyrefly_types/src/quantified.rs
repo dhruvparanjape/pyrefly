@@ -855,6 +855,18 @@ impl Quantified {
             .unwrap_or_else(|never| match never {})
     }
 
+    /// The gradual form of the quantified, as `as_gradual_type` computes it, if it has a default.
+    /// The default is read once.
+    pub fn gradual_default<E: TypeEnv + ?Sized>(&self, env: &E) -> Option<Type> {
+        let default = self.default(env)?;
+        Some(
+            self.try_gradual_type_of(Some(default), env, 0, &mut |_, depth| {
+                Ok::<_, Infallible>(depth)
+            })
+            .unwrap_or_else(|never| match never {}),
+        )
+    }
+
     /// Compute the ordinary gradual argument, giving the caller a chance to
     /// bound every borrowed default before it is copied. `before_copy` returns
     /// the deepest position in the copied default for checking nested defaults.
@@ -872,6 +884,17 @@ impl Quantified {
         depth: usize,
         before_copy: &mut impl FnMut(Option<&Type>, usize) -> Result<usize, Limit>,
     ) -> Result<Type, Limit> {
+        self.try_gradual_type_of(self.default(env), env, depth, before_copy)
+    }
+
+    /// The gradual form of the quantified given its default, `default`.
+    fn try_gradual_type_of<E: TypeEnv + ?Sized, Limit>(
+        &self,
+        default: Option<&Type>,
+        env: &E,
+        depth: usize,
+        before_copy: &mut impl FnMut(Option<&Type>, usize) -> Result<usize, Limit>,
+    ) -> Result<Type, Limit> {
         let mut expanding = match &self.identity.origin {
             QuantifiedOrigin::Pep695(decl)
             | QuantifiedOrigin::ScopedLegacy(decl)
@@ -880,7 +903,7 @@ impl Quantified {
         };
         Self::try_gradual_type_of_default(
             self.kind(),
-            self.default(env),
+            default,
             &mut expanding,
             env,
             depth,

@@ -603,7 +603,10 @@ impl TArgs {
     pub(crate) fn display_count(&self, env: &dyn TypeEnv) -> usize {
         let mut last_non_default = 0;
         for (i, (param, arg)) in self.iter_paired().enumerate() {
-            if param.default(env).is_none() || arg != &param.as_gradual_type(env) {
+            if param
+                .gradual_default(env)
+                .is_none_or(|default| arg != &default)
+            {
                 last_non_default = i + 1;
             }
         }
