@@ -106,3 +106,26 @@ assert_type(Book.authors.through, type[Authorship])
 assert_type(Book().reviewers, ManyRelatedManager[Author])
 "#,
 );
+
+// A target named by a string is resolved for class access as well as for instances.
+django_testcase!(
+    test_string_target,
+    r#"
+from typing import assert_type
+
+from django.db import models
+from django.db.models.fields.related_descriptors import ManyRelatedManager, ManyToManyDescriptor
+
+class Book(models.Model):
+    authors = models.ManyToManyField("Author", through="Authorship")
+
+class Author(models.Model): ...
+
+class Authorship(models.Model):
+    book = models.ForeignKey(Book, on_delete=models.CASCADE)
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+assert_type(Book.authors, ManyToManyDescriptor[Author, Authorship])
+assert_type(Book().authors, ManyRelatedManager[Author, Authorship])
+"#,
+);
