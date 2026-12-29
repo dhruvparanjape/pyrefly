@@ -1156,7 +1156,8 @@ def g() -> None: ...
 Default severity: `hint`
 
 A block of code that is inactive in the current type-checking configuration. Pyrefly does not check
-inactive code, and the IDE greys it out.
+inactive code, and the IDE greys it out. Suppression comments in inactive code are never reported as
+unused, since another configuration may need them.
 
 Before 1.5.0, this was an IDE-only diagnostic named `unreachable-code`, which could not be
 configured.
@@ -1718,6 +1719,14 @@ class Box(Generic[T]):
 
 </Since>
 
+<Since version="1.6.0">
+
+## invalid-variance-init-subclass
+
+An `invalid-variance` error on `__init_subclass__`.
+
+</Since>
+
 ## invalid-yield
 
 This error arises when `yield` is used in a way that is not allowed. For example:
@@ -1771,6 +1780,23 @@ import os
 
 # pyrefly: ignore-errors  # inert here — flagged as misplaced-ignore
 x: int = "not an int"  # this error is still reported
+```
+
+</Since>
+
+<Since version="1.6.0">
+
+## misplaced-partial
+
+A `# pyrefly: partial` directive, which makes a shape-stub file patch the module beneath it,
+only takes effect before the first statement other than the module docstring, in a file of a
+`{package}-shape-stubs` package. Anywhere else it has no effect, so Pyrefly flags it. An ignore
+comment cannot suppress this error.
+
+```python
+from torch import Tensor
+
+# pyrefly: partial  # misplaced-partial: the file replaces `torch` instead of patching it
 ```
 
 </Since>
@@ -3142,7 +3168,7 @@ A condition that consults the runtime environment — `sys.version_info`, `sys.p
 configuration being checked and is live under another, so flagging it would be a false
 positive on code that deliberately supports several environments.
 
-Unreachable regions are grayed out in the editor.
+Unreachable regions are grayed out in the editor, and Pyrefly reports no other errors in them, except those that do not depend on the code running, such as syntax errors. Suppression comments in them are never reported as unused.
 
 <Since version="1.4.0">
 
@@ -3246,6 +3272,24 @@ c = C()
 if isinstance(c, P):
     pass
 ```
+
+<Since version="1.6.0">
+
+## unsafe-sequential-mutation
+
+With the PyTorch shape stubs, Pyrefly checks which modules a `Sequential` contains. `+=` mutates that list in place, so another name for the same container can still have its old type. Pyrefly infers the concatenated type for the assignment target, but does not update aliases.
+
+```python
+from torch import nn
+
+model = nn.Sequential(nn.Linear(3, 4))
+extra = nn.Sequential(nn.Linear(4, 5))
+model += extra  # unsafe-sequential-mutation
+```
+
+Use `model = model + extra` if aliases do not need to see the change. If the mutation is intentional, suppress `unsafe-sequential-mutation` on that line.
+
+</Since>
 
 ## unsupported
 
@@ -3426,7 +3470,7 @@ async def bar():
 
 Default severity: `ignore`
 
-This error is raised when a `# pyrefly: ignore` comment is not used to suppress an error, and can be safely removed.
+This error is raised when a `# pyrefly: ignore` comment is not used to suppress an error, and can be safely removed. A comment in unreachable or inactive code is never reported.
 
 <Since version="1.5.0">
 

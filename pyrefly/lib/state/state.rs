@@ -12,9 +12,6 @@ use std::collections::hash_map::Entry;
 use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Display;
-use std::fs::File;
-use std::io::BufWriter;
-use std::io::Write;
 use std::iter;
 use std::mem;
 use std::path::Path;
@@ -38,7 +35,7 @@ use itertools::Either;
 use itertools::EitherOrBoth;
 use itertools::Itertools;
 use pyrefly_build::handle::Handle;
-use pyrefly_build::handle::SitePackagePath;
+use pyrefly_build::handle::ImporterEnvironment;
 use pyrefly_build::module_resolver::DirEntryCache;
 use pyrefly_config::config::ConfigFile;
 use pyrefly_config::environment::environment::PythonEnvironment;
@@ -81,7 +78,6 @@ use pyrefly_util::demand_tree::DemandCollector;
 use pyrefly_util::demand_tree::DemandEdge;
 use pyrefly_util::demand_tree::DemandSpan;
 use pyrefly_util::events::CategorizedEvents;
-use pyrefly_util::fs_anyhow;
 use pyrefly_util::lock::Mutex;
 use pyrefly_util::lock::RwLock;
 use pyrefly_util::locked_map::LockedMap;
@@ -105,7 +101,6 @@ use starlark_map::Hashed;
 use starlark_map::small_map::SmallMap;
 use starlark_map::small_set::SmallSet;
 use tracing::debug;
-use tracing::info;
 use web_time::Instant;
 
 use crate::alt::answers::AnswerEntry;
@@ -127,6 +122,7 @@ use crate::alt::class::class_field::ClassField;
 use crate::alt::traits::Solve;
 use crate::binding::binding::AnyExportedKey;
 use crate::binding::binding::Exported;
+use crate::binding::binding::Key;
 use crate::binding::binding::KeyAbstractClassCheck;
 use crate::binding::binding::KeyClassBaseType;
 use crate::binding::binding::KeyClassDeprecation;
@@ -180,14 +176,16 @@ use crate::state::module::CleanGuard;
 use crate::state::module::ModuleState;
 use crate::state::module::ModuleStateMut;
 use crate::state::module::ModuleStateReader;
+use crate::state::module_timings::ModuleTimings;
+use crate::state::module_timings::TimingScope;
 use crate::state::require::Require;
 #[cfg(test)]
 use crate::state::require::RequireLevels;
 use crate::state::steps::Context;
 use crate::state::steps::ParsedModule;
 use crate::state::steps::PysaContext;
+use crate::state::steps::ReadToken;
 use crate::state::steps::Step;
-use crate::state::steps::StepsMut;
 use crate::state::subscriber::Subscriber;
 
 /// Tracks fine-grained dependency on a single exported name.
@@ -215,6 +213,10 @@ pub(crate) struct ModuleDeps {
     pub(crate) names: SmallMap<Name, NameDep>,
     /// Do we depend on the wildcard export set?
     pub(crate) wildcard: bool,
+    /// Do we depend on which names the module defines or exports? Adding or removing any name
+    /// affects us, whether the module defines it or a star import binds it. Always false in a
+    /// change set, which records added and removed names in `names`.
+    pub(crate) name_set: bool,
     /// Which exported keys of classes, and which classes' declared fields and definition facts
     /// (their rows in `BindingsMetadata`), do we depend on?
     pub(crate) classes: ClassReads,
@@ -597,6 +599,10 @@ pub(crate) enum ModuleDep {
     /// existence-level only; used by call sites that want every export
     /// without establishing per-name dependencies.
     EveryExportUntracked,
+    /// `LookupExport::get_every_export` — depends on which names the module exports.
+    EveryExport,
+    /// `LookupExport::defined_names` — depends on which names the module defines.
+    DefinedNames,
     /// Depend on one synthesized field of a class, which attribute lookup reads by name, rather
     /// than on all the synthesized fields of the class.
     SynthesizedField(ClassDefId, Name),
@@ -606,6 +612,18 @@ impl ModuleChanges {
     /// Record that a key's value changed (key still exists).
     /// For name keys, sets `type_ = true` to indicate a type-level change.
     pub(crate) fn add_key(&mut self, key: AnyExportedKey) {
+        // An entry for an added or removed name, such as one the exports diff records when a
+        // star-imported name becomes a definition, already invalidates every dependency on the
+        // name and on which names the module defines, and must stay that way.
+        if let AnyExportedKey::KeyExport(k) = &key
+            && self
+                .0
+                .names
+                .get(&k.0)
+                .is_some_and(|ch| !ch.type_ && !ch.metadata)
+        {
+            return;
+        }
         self.0.add_key(key);
     }
 
@@ -754,6 +772,9 @@ impl ModuleDeps {
             ModuleDep::Wildcard => {
                 self.wildcard = true;
             }
+            ModuleDep::DefinedNames | ModuleDep::EveryExport => {
+                self.name_set = true;
+            }
             ModuleDep::SynthesizedField(..) => {
                 let read = ClassRead::of_dep(&dep).expect("a dependency on a class");
                 self.classes.insert(read);
@@ -778,12 +799,14 @@ impl ModuleDeps {
         self.type_aliases.extend(other.type_aliases);
         self.declarations.extend(other.declarations);
         self.wildcard |= other.wildcard;
+        self.name_set |= other.name_set;
         self.django_relations |= other.django_relations;
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         self.names.is_empty()
             && !self.wildcard
+            && !self.name_set
             && self.classes.is_empty()
             && self.type_aliases.is_empty()
             && self.declarations.is_empty()
@@ -805,6 +828,9 @@ impl ModuleDeps {
     /// A type/metadata-only change only invalidates deps with the matching flag.
     pub(crate) fn invalidated_by(&self, changed: &ModuleChanges) -> bool {
         if self.wildcard || changed.0.wildcard {
+            return true;
+        }
+        if self.name_set && changed.0.names.values().any(|ch| !ch.type_ && !ch.metadata) {
             return true;
         }
         for (name, dep) in &self.names {
@@ -858,14 +884,29 @@ impl ModuleDep {
             ModuleDep::IsSubmoduleImportedImplicitly(_) => "is_submodule_imported_implicitly",
             ModuleDep::Wildcard => "get_wildcard",
             ModuleDep::EveryExportUntracked => "get_every_export_untracked",
+            ModuleDep::EveryExport => "get_every_export",
+            ModuleDep::DefinedNames => "defined_names",
             ModuleDep::SynthesizedField(..) => "synthesized_field",
         }
     }
 }
 
-/// Pre-rebuild data saved for diffing at the Solutions step.
-/// Populated during `clean()`, consumed during `demand()` at Solutions.
+/// What other modules may have read from a module before it was rebuilt, saved for diffing at the
+/// Solutions step. Populated during `clean()`, consumed during `demand()` at Solutions.
 #[derive(Debug, Default)]
+enum ReadVersions {
+    /// No version that is not yet compared with the new solutions.
+    #[default]
+    None,
+    /// One version.
+    One(OldData),
+    /// More than one version, because a cancelled run left the module unsolved after others could
+    /// read it. The versions are not kept, so everything that read the module is invalidated.
+    Many,
+}
+
+/// The data of one version of a module.
+#[derive(Debug)]
 pub(crate) struct OldData {
     pub(crate) exports: Option<Arc<Exports>>,
     pub(crate) answers: Option<Arc<Answers>>,
@@ -904,9 +945,7 @@ struct ModuleDataMut {
     handle: Handle,
     config: RwLock<ArcId<ConfigFile>>,
     state: ModuleStateMut,
-    /// Pre-rebuild data saved for diffing at the Solutions step.
-    /// Populated during `clean()`, consumed during `demand()` at Solutions.
-    old: Mutex<OldData>,
+    old: Mutex<ReadVersions>,
     /// Import resolution cache: module names from import statements → resolved handles.
     /// Only contains deps that were resolved via `find_import`.
     imports: RwLock<Arc<HashMap<ModuleName, FindingOrError<Handle>, BuildNoHash>>>,
@@ -1011,7 +1050,7 @@ struct StateData {
     modules: HashMap<Handle, ModuleData>,
     /// Keyed by config and by the Python environment that the loader resolves imports in, if it
     /// is not the config's own.
-    loaders: SmallMap<(ArcId<ConfigFile>, Option<SitePackagePath>), Arc<LoaderFindCache>>,
+    loaders: SmallMap<(ArcId<ConfigFile>, Option<ImporterEnvironment>), Arc<LoaderFindCache>>,
     /// The directory listings that every loader reads. Listings do not depend on the config, so
     /// loaders share them; they are replaced when files are created or removed.
     dir_cache: Arc<DirEntryCache>,
@@ -1116,7 +1155,8 @@ pub(crate) struct TransactionData<'a> {
     state: &'a State,
     stdlib: SmallMap<SysInfo, Arc<Stdlib>>,
     updated_modules: LockedMap<Handle, ArcId<ModuleDataMut>>,
-    updated_loaders: LockedMap<(ArcId<ConfigFile>, Option<SitePackagePath>), Arc<LoaderFindCache>>,
+    updated_loaders:
+        LockedMap<(ArcId<ConfigFile>, Option<ImporterEnvironment>), Arc<LoaderFindCache>>,
     /// See `StateData::dir_cache`.
     dir_cache: Arc<DirEntryCache>,
     memory_overlay: MemoryFilesOverlay,
@@ -1178,6 +1218,7 @@ impl<'a> TransactionData<'a> {
                 readable,
                 timing: Default::default(),
                 demand_collector: None,
+                module_timings: None,
             })
         } else {
             Err(state_lock_blocked)
@@ -1201,9 +1242,21 @@ pub struct Transaction<'a> {
     /// [`Transaction::set_demand_collector`] before `run`; read by
     /// `TransactionHandle` event sites.
     demand_collector: Option<DemandCollector>,
+    /// The time of each step of each module, when set via [`Transaction::set_module_timings`]
+    /// before `run`.
+    module_timings: Option<Arc<ModuleTimings>>,
 }
 
 impl<'a> Transaction<'a> {
+    /// A token for reading the steps of this transaction's modules.
+    pub(crate) fn read_token(&self) -> ReadToken<'_> {
+        // SAFETY: `self.data.now` changes only through `&mut self` (in `run_step`), so it is the
+        // current epoch for as long as the token borrows `self`. The modules in
+        // `self.data.updated_modules`, the only `StepsMut` read with the token, belong to this
+        // transaction alone.
+        unsafe { ReadToken::new(self.data.now) }
+    }
+
     /// Drops the lock and retains just the underlying data.
     pub(crate) fn save(self, telemetry: &mut TelemetryEvent) -> TransactionData<'a> {
         let Transaction {
@@ -1213,6 +1266,7 @@ impl<'a> Transaction<'a> {
             readable,
             timing,
             demand_collector: _,
+            module_timings: _,
         } = self;
         drop(readable);
         let mut stats = stats.into_inner();
@@ -1236,6 +1290,11 @@ impl<'a> Transaction<'a> {
     /// harvest the tree.
     pub fn set_demand_collector(&mut self, collector: Option<DemandCollector>) {
         self.demand_collector = collector;
+    }
+
+    /// Record the time of each step of each module from now on; see [`ModuleTimings`].
+    pub(crate) fn set_module_timings(&mut self, timings: Option<Arc<ModuleTimings>>) {
+        self.module_timings = timings;
     }
 
     /// Take the demand-tree roots collected during this run. Returns an
@@ -1302,7 +1361,7 @@ impl<'a> Transaction<'a> {
 
     /// Set a hook called per solved module while its answers are still live (before
     /// eviction), letting per-module analyses (e.g. `coverage`) read them without retaining them.
-    pub(crate) fn set_solutions_hook(
+    pub fn set_solutions_hook(
         &mut self,
         hook: Option<Box<dyn Fn(&Handle, &Transaction) + Send + Sync + 'a>>,
     ) {
@@ -1361,13 +1420,13 @@ impl<'a> Transaction<'a> {
     }
 
     /// Returns a handle that can be used to cancel ongoing work in this transaction.
-    pub(crate) fn get_cancellation_handle(&self) -> CancellationHandle {
+    pub fn get_cancellation_handle(&self) -> CancellationHandle {
         self.data.todo.get_cancellation_handle()
     }
 
     /// Replace the internal cancellation handle so that a previously cancelled
     /// transaction can run work again.
-    pub(crate) fn reset_cancellation(&mut self) {
+    pub fn reset_cancellation(&mut self) {
         self.data.todo.reset_cancellation();
     }
 
@@ -1379,11 +1438,11 @@ impl<'a> Transaction<'a> {
     }
 
     pub fn get_solutions(&self, handle: &Handle) -> Option<Arc<Solutions>> {
-        self.with_module_inner(handle, |x| x.get_solutions())
+        self.with_module_inner(handle, |x| x.get_solutions(self.read_token()))
     }
 
     pub(crate) fn get_answers(&self, handle: &Handle) -> Option<Arc<Answers>> {
-        self.with_module_inner(handle, |x| x.get_answers())
+        self.with_module_inner(handle, |x| x.get_answers(self.read_token()))
     }
 
     /// Look up the `BindingsMetadata` of a module.
@@ -1419,11 +1478,12 @@ impl<'a> Transaction<'a> {
             stdlib: self.get_stdlib(handle),
             thread_state: ThreadState::new(config.recursion_limit_config()),
             answer_scope: AnswerScope::new(),
+            modules: RefCell::default(),
         }
     }
 
     pub(crate) fn get_ast(&self, handle: &Handle) -> Option<Arc<ruff_python_ast::ModModule>> {
-        self.with_module_inner(handle, |x| x.get_ast())
+        self.with_module_inner(handle, |x| x.get_ast(self.read_token()))
     }
 
     pub(crate) fn endpoint_module_cache(&self) -> &EndpointModuleCache {
@@ -1431,7 +1491,7 @@ impl<'a> Transaction<'a> {
     }
 
     pub(crate) fn get_parsed_module(&self, handle: &Handle) -> Option<Arc<ParsedModule>> {
-        self.with_module_inner(handle, |x| x.get_parsed_module())
+        self.with_module_inner(handle, |x| x.get_parsed_module(self.read_token()))
     }
 
     pub(crate) fn get_config(&self, handle: &Handle) -> Option<ArcId<ConfigFile>> {
@@ -1440,7 +1500,7 @@ impl<'a> Transaction<'a> {
     }
 
     pub(crate) fn get_load(&self, handle: &Handle) -> Option<Arc<Load>> {
-        self.with_module_inner(handle, |x| x.get_load())
+        self.with_module_inner(handle, |x| x.get_load(self.read_token()))
     }
 
     /// The load of `handle`, loading the module if this transaction has not. A module that this
@@ -1465,23 +1525,25 @@ impl<'a> Transaction<'a> {
         self.demand(module_data, Step::Load);
         module_data
             .state
-            .get_load()
+            .get_load(self.read_token())
             .expect("a module has a load once its load step is computed")
     }
 
     pub fn get_errors<'b>(&self, handles: impl IntoIterator<Item = &'b Handle>) -> Errors {
+        let token = self.read_token();
         Errors::new(
             handles
                 .into_iter()
                 .filter_map(|handle| {
                     self.with_module_config_inner(handle, |config, x| {
                         Some(LoadErrors {
-                            load: x.get_load()?,
-                            parse_errors: x.parse_errors(),
-                            binding_errors: x.binding_errors(),
-                            solve_errors: x.solve_errors(),
+                            load: x.get_load(token)?,
+                            parse_errors: x.parse_errors(token),
+                            binding_errors: x.binding_errors(token),
+                            unchecked: x.unchecked(token),
+                            solve_errors: x.solve_errors(token),
                             import_cycle_errors: self.data.import_cycles.errors(handle),
-                            module_ranges: x.module_ranges(),
+                            module_ranges: x.module_ranges(token),
                             config: config.dupe(),
                         })
                     })
@@ -1491,7 +1553,7 @@ impl<'a> Transaction<'a> {
     }
 
     /// The loaded handles, one per file. A file checked in several Python environments has a
-    /// handle for each, which differ only in the importer's site-package path. Keep the handle of
+    /// handle for each, which differ only in the importer's environment. Keep the handle of
     /// the file's own environment if it was checked there, or one importer's copy otherwise.
     pub(crate) fn loaded_handles_one_per_file(&self) -> Vec<Handle> {
         let file = |handle: &Handle| {
@@ -1506,8 +1568,8 @@ impl<'a> Transaction<'a> {
             .filter(|handle| self.get_load(handle).is_some())
             // Put each file's handles together, with the handle of its own environment first.
             .sorted_by(|a, b| {
-                (file(a), a.importer_site_package_path().is_some())
-                    .cmp(&(file(b), b.importer_site_package_path().is_some()))
+                (file(a), a.importer_environment().is_some())
+                    .cmp(&(file(b), b.importer_environment().is_some()))
             })
             .dedup_by(|a, b| file(a) == file(b))
             .collect()
@@ -1662,7 +1724,7 @@ impl<'a> Transaction<'a> {
                                 &self
                                     .get_config(copy)
                                     .unwrap_or_else(|| self.data.state.get_config(copy)),
-                                copy.importer_site_package_path(),
+                                copy.importer_environment(),
                             )
                             .find_import(copy.module(), Some(copy.path()), None)
                             .finding()
@@ -1701,6 +1763,42 @@ impl<'a> Transaction<'a> {
             }
         }
         transitive_rdeps
+    }
+
+    /// The modules whose `import` and `from` statements name one of `names`, according to the
+    /// reference index that each module keeps. They need not depend on the module that they name:
+    /// `from a.b import c` names `a`, but depends on `a.b` alone.
+    pub(crate) fn get_importers(&self, names: &SmallSet<ModuleName>) -> Vec<Handle> {
+        self.handles()
+            .into_iter()
+            .filter(|importer| {
+                self.get_solutions(importer)
+                    .and_then(|solutions| solutions.get_index())
+                    .is_some_and(|index| {
+                        let index = index.lock();
+                        names
+                            .iter()
+                            .any(|name| index.module_references.contains_key(name))
+                    })
+            })
+            .collect()
+    }
+
+    /// The distinct configs of the modules in this transaction, or a superset of them. Many
+    /// modules share each config, so a question that depends only on the config is cheaper to
+    /// answer for each of these than for each module.
+    pub(crate) fn configs(&self) -> SmallSet<ArcId<ConfigFile>> {
+        self.data
+            .updated_modules
+            .iter_unordered()
+            .map(|(_, module)| module.config.read().dupe())
+            .chain(
+                self.readable
+                    .modules
+                    .values()
+                    .map(|module| module.config.dupe()),
+            )
+            .collect()
     }
 
     /// Return all handles for which there is data, in a non-deterministic order.
@@ -1772,7 +1870,7 @@ impl<'a> Transaction<'a> {
             }
         } else {
             for (handle, module) in self.data.updated_modules.iter_unordered() {
-                let lines = module.state.line_count();
+                let lines = module.state.line_count(self.read_token());
                 if user_handles.contains(handle) {
                     user_lines += lines;
                 } else {
@@ -1802,19 +1900,8 @@ impl<'a> Transaction<'a> {
         module: ModuleName,
         path: Option<&ModulePath>,
     ) -> FindingOrError<Handle> {
-        let config = self.get_module(handle).config.read().dupe();
-        let path = match path {
-            Some(path) => FindingOrError::new_finding(path.dupe()),
-            None => self
-                .get_cached_loader(&config, handle.importer_site_package_path())
-                .find_import(module, Some(handle.path()), Some(&self.timing)),
-        };
-        path.map(|path| {
-            self.data.state.imported_handle_with_config(
-                handle,
-                &config,
-                ModuleKey::new(module, &path),
-            )
+        self.import_handle_with(handle, module, path, |loader| {
+            loader.find_import(module, Some(handle.path()), Some(&self.timing))
         })
     }
 
@@ -1827,9 +1914,8 @@ impl<'a> Transaction<'a> {
         fallback_style: Option<ModuleStyle>,
         include_interpreter_stdlib: bool,
     ) -> FindingOrError<Handle> {
-        let config = self.get_module(handle).config.read().dupe();
-        self.get_cached_loader(&config, handle.importer_site_package_path())
-            .find_import_including_replaced(
+        self.import_handle_with(handle, module, None, |loader| {
+            loader.find_import_including_replaced(
                 module,
                 Some(handle.path()),
                 preferred_style,
@@ -1837,13 +1923,7 @@ impl<'a> Transaction<'a> {
                 include_interpreter_stdlib,
                 Some(&self.timing),
             )
-            .map(|path| {
-                self.data.state.imported_handle_with_config(
-                    handle,
-                    &config,
-                    ModuleKey::new(module, &path),
-                )
-            })
+        })
     }
 
     /// Create a handle for import `module` within the handle `handle`, preferring `.py` over `.pyi`
@@ -1854,25 +1934,49 @@ impl<'a> Transaction<'a> {
         path: Option<&ModulePath>,
         include_interpreter_stdlib: bool,
     ) -> FindingOrError<Handle> {
-        let config = self.get_module(handle).config.read().dupe();
-        let path = match path {
-            Some(path) => FindingOrError::new_finding(path.dupe()),
-            None => self
-                .get_cached_loader(&config, handle.importer_site_package_path())
-                .find_import_prefer_executable(
-                    module,
-                    Some(handle.path()),
-                    include_interpreter_stdlib,
-                    Some(&self.timing),
-                ),
-        };
-        path.map(|path| {
-            self.data.state.imported_handle_with_config(
-                handle,
-                &config,
-                ModuleKey::new(module, &path),
+        self.import_handle_with(handle, module, path, |loader| {
+            loader.find_import_prefer_executable(
+                module,
+                Some(handle.path()),
+                include_interpreter_stdlib,
+                Some(&self.timing),
             )
         })
+    }
+
+    /// Create a handle for import `module` within the handle `handle`, of the module at `path` if
+    /// one is given, or otherwise of the module that `find` finds with the importer's loader.
+    fn import_handle_with(
+        &self,
+        handle: &Handle,
+        module: ModuleName,
+        path: Option<&ModulePath>,
+        find: impl FnOnce(&LoaderFindCache) -> FindingOrError<ModulePath>,
+    ) -> FindingOrError<Handle> {
+        let config = self.get_module(handle).config.read().dupe();
+        let loader = self.get_cached_loader(&config, handle.importer_environment());
+        let path = match path {
+            Some(path) => FindingOrError::new_finding(path.dupe()),
+            None => find(&loader),
+        };
+        path.map(|path| self.import_handle_at(handle, &config, &loader, module, &path))
+    }
+
+    /// The handle of the module that the import of `module` from `importer` finds at `path` with
+    /// the importer's `loader`.
+    fn import_handle_at(
+        &self,
+        importer: &Handle,
+        importer_config: &ConfigFile,
+        loader: &LoaderFindCache,
+        module: ModuleName,
+        path: &ModulePath,
+    ) -> Handle {
+        self.data.state.imported_handle_with_config(
+            importer,
+            importer_config,
+            loader.import_key(module, path, importer.key(), Some(&self.timing)),
+        )
     }
 
     /// Create a handle for import `module` within the handle `handle`
@@ -1898,7 +2002,15 @@ impl<'a> Transaction<'a> {
             let deps = mem::take(&mut *deps_lock);
             *module_data.django_model_modules.write() = None;
             *module_data.django_settings_module.write() = None;
-            guard.rebuild(clear_ast, self.data.now, &mut module_data.old.lock());
+            let version = guard.rebuild(clear_ast, self.read_token());
+            // Other modules read at least the Exports, so without them nothing read this version.
+            if version.exports.is_some() {
+                let mut old = module_data.old.lock();
+                *old = match *old {
+                    ReadVersions::None => ReadVersions::One(version),
+                    ReadVersions::One(_) | ReadVersions::Many => ReadVersions::Many,
+                };
+            }
             for dep_handle in deps.keys() {
                 let mut rdeps = self.get_module(dep_handle).rdeps.lock();
                 let removed = Arc::make_mut(&mut rdeps).remove(&module_data.handle);
@@ -1913,7 +2025,7 @@ impl<'a> Transaction<'a> {
             // We have increased the `Require` level, so redo everything to make sure
             // we capture everything.
             // Could be optimized to do less work (e.g. if you had Retain::Error before don't need to reload)
-            guard.store_load(None);
+            guard.store_load(self.read_token(), None);
             rebuild(true);
             return;
         }
@@ -1930,7 +2042,12 @@ impl<'a> Transaction<'a> {
             if self_error.is_some()
                 || match &file_contents {
                     FileContents::Source(code) => {
+                        old_load.module_info.source_type().is_ipynb()
+                            || code.as_str() != old_load.module_info.contents().as_str()
+                    }
+                    FileContents::IPython(code) => {
                         old_load.module_info.is_notebook()
+                            || !old_load.module_info.source_type().is_ipynb()
                             || code.as_str() != old_load.module_info.contents().as_str()
                     }
                     FileContents::Notebook(notebook) => {
@@ -1948,13 +2065,15 @@ impl<'a> Transaction<'a> {
                 ) {
                     self.data.inputs_changed.store(true, Ordering::Relaxed);
                 }
-                guard.store_load(Some(Arc::new(Load::load_from_data(
-                    module_data.handle.module(),
-                    module_data.handle.path().dupe(),
-                    old_load.error_style,
-                    file_contents,
-                    self_error,
-                ))));
+                guard.store_load(
+                    self.read_token(),
+                    Some(Arc::new(Load::load_from_data(
+                        module_data.handle.key(),
+                        old_load.error_style,
+                        file_contents,
+                        self_error,
+                    ))),
+                );
                 rebuild(true);
                 return;
             }
@@ -1964,11 +2083,14 @@ impl<'a> Transaction<'a> {
         if dirty.deps()
             && let Some(old_load) = guard.get_load()
         {
-            guard.store_load(Some(Arc::new(Load {
-                load_errors: old_load.load_errors.dupe(),
-                error_style: old_load.error_style,
-                module_info: old_load.module_info.clone(),
-            })));
+            guard.store_load(
+                self.read_token(),
+                Some(Arc::new(Load {
+                    load_errors: old_load.load_errors.dupe(),
+                    error_style: old_load.error_style,
+                    module_info: old_load.module_info.clone(),
+                })),
+            );
             rebuild(false);
             return;
         }
@@ -1976,8 +2098,7 @@ impl<'a> Transaction<'a> {
         // Validate the find flag.
         if dirty.find() {
             let config = module_data.config.read().dupe();
-            let loader =
-                self.get_cached_loader(&config, module_data.handle.importer_site_package_path());
+            let loader = self.get_cached_loader(&config, module_data.handle.importer_environment());
             let mut is_dirty = false;
 
             // Only check imports (not all deps), since only import-statement deps
@@ -1991,10 +2112,12 @@ impl<'a> Transaction<'a> {
                         Some(&self.timing),
                     )
                     .map(|path| {
-                        self.data.state.imported_handle_with_config(
+                        self.import_handle_at(
                             &module_data.handle,
                             &config,
-                            ModuleKey::new(*module_name, &path),
+                            &loader,
+                            *module_name,
+                            &path,
                         )
                     });
                 if *cached != fresh {
@@ -2045,11 +2168,14 @@ impl<'a> Transaction<'a> {
             if is_dirty {
                 // Create new ErrorCollector to clear old errors from the previous config
                 if let Some(old_load) = guard.get_load() {
-                    guard.store_load(Some(Arc::new(Load {
-                        load_errors: old_load.load_errors.dupe(),
-                        error_style: old_load.error_style,
-                        module_info: old_load.module_info.clone(),
-                    })));
+                    guard.store_load(
+                        self.read_token(),
+                        Some(Arc::new(Load {
+                            load_errors: old_load.load_errors.dupe(),
+                            error_style: old_load.error_style,
+                            module_info: old_load.module_info.clone(),
+                        })),
+                    );
                 }
                 rebuild(false);
                 return;
@@ -2057,7 +2183,7 @@ impl<'a> Transaction<'a> {
         }
 
         // The module was not dirty.
-        guard.finish_clean(self.data.now);
+        guard.finish_clean(self.read_token());
     }
 
     /// Try to mark a module as dirty due to dependency changes.
@@ -2082,6 +2208,13 @@ impl<'a> Transaction<'a> {
     /// This is the normal incremental path. For transitive invalidation (used when
     /// mutable dependency cycles are detected), see `invalidate_rdeps`.
     fn demand(&self, module_data: &ArcId<ModuleDataMut>, step: Step) {
+        // Cleaning and waiting for other threads belong to no step.
+        let _excluded = self.module_timings.as_ref().map(|t| t.exclude());
+        let waiting = || {
+            self.module_timings
+                .as_ref()
+                .map(|t| t.wait(&module_data.handle, step))
+        };
         let mut computed = false;
 
         // Clean the module if it hasn't been cleaned in this epoch.
@@ -2090,7 +2223,7 @@ impl<'a> Transaction<'a> {
         // We check the epoch optimistically before calling try_start_clean
         // to avoid taking the computing mutex.
         if !module_data.state.is_checked(self.data.now)
-            && let Some(guard) = module_data.state.try_start_clean(self.data.now)
+            && let Some(guard) = module_data.state.try_start_clean(self.data.now, waiting)
         {
             let clean_start = Timer::start();
             self.clean(module_data, guard);
@@ -2110,7 +2243,7 @@ impl<'a> Transaction<'a> {
 
             // Try to acquire exclusive compute access for the next step.
             let wait_start = Timer::start();
-            let result = module_data.state.try_start_compute(step);
+            let result = module_data.state.try_start_compute(step, waiting);
             let wait_ns = wait_start.elapsed().as_nanos() as u64;
             if wait_ns > 1000 {
                 self.timing
@@ -2153,8 +2286,7 @@ impl<'a> Transaction<'a> {
                 });
             let ctx = Context {
                 require,
-                module: module_data.handle.module(),
-                path: module_data.handle.path(),
+                key: module_data.handle.key(),
                 sys_info: module_data.handle.sys_info(),
                 memory: &self.memory_lookup(),
                 uniques: &self.data.state.uniques,
@@ -2167,8 +2299,6 @@ impl<'a> Transaction<'a> {
                 infer_with_first_use: config.infer_with_first_use(module_data.handle.path()),
                 tensor_shapes,
                 use_shape_comments_and_stubs: config.use_shape_comments_and_stubs(),
-                strict_callable_subtyping: config
-                    .strict_callable_subtyping(module_data.handle.path()),
                 strict_partial_subtyping: config
                     .strict_partial_subtyping(module_data.handle.path()),
                 legacy_overload_expansion: config
@@ -2185,12 +2315,25 @@ impl<'a> Transaction<'a> {
                 timing: Some(&self.timing),
             };
 
+            // The Ast and the Answers are published as evictable when this transaction will
+            // evict them below.
+            let evict_answers = !require.keep_answers() || self.data.evict_answers_after_scip_hook;
+            let evictable = match todo {
+                Step::Ast => !require.keep_ast(),
+                Step::Answers => evict_answers,
+                Step::Load | Step::Exports | Step::Solutions => false,
+            };
             // Compute the step. This stores the result and advances current_step,
             // then releases the computing flag and notifies waiting threads.
             // Post-compute work (diffing, invalidation, eviction) runs without
             // the flag held.
             let compute_start = Timer::start();
-            let post = guard.compute(&ctx);
+            let timed = self
+                .module_timings
+                .as_ref()
+                .map(|t| t.time(&module_data.handle, todo));
+            let post = guard.compute(&ctx, evictable);
+            drop(timed);
             let elapsed_ns = compute_start.elapsed().as_nanos() as u64;
             let (ns_counter, count_counter) = match todo {
                 Step::Load => (&self.timing.step_load_ns, &self.timing.step_load_count),
@@ -2222,48 +2365,51 @@ impl<'a> Transaction<'a> {
             // saved during reset_for_rebuild().
             let mut changed = ModuleChanges::default();
             if todo == Step::Solutions {
-                // Take old step data saved during clean/rebuild.
-                let mut old = module_data.old.lock();
-                let old_exports = old.exports.take();
-                let old_answers = old.answers.take();
-                let old_solutions = old.solutions.take();
-                drop(old);
+                // Take the old versions first, so that the lock is not held while diffing.
+                let old = mem::take(&mut *module_data.old.lock());
+                match old {
+                    ReadVersions::None => {}
+                    ReadVersions::Many => changed.0.wildcard = true,
+                    ReadVersions::One(old) => {
+                        let new_exports = module_data
+                            .state
+                            .get_exports(self.read_token())
+                            .expect("exports must exist after computing Solutions");
+                        let new_solutions = module_data
+                            .state
+                            .get_solutions(self.read_token())
+                            .expect("solutions must exist after computing Solutions");
 
-                // Exports diffing: compare old vs new exports.
-                if let Some(old_exp) = old_exports {
-                    let new_exports = module_data
-                        .state
-                        .get_exports()
-                        .expect("exports must exist after computing Solutions");
-                    old_exp.changed_exports(&new_exports, ctx.lookup, &mut changed);
-                }
+                        // Exports diffing: compare old vs new exports.
+                        if let Some(old_exports) = old.exports {
+                            old_exports.changed_exports(&new_exports, ctx.lookup, &mut changed);
+                        }
 
-                // Solutions diffing: compare old vs new solutions.
-                let new_solutions = module_data
-                    .state
-                    .get_solutions()
-                    .expect("solutions must exist after computing Solutions");
-                // Class rows: the fields each class declares and its definition facts, which other
-                // modules read from the row rather than through an exported key. Without old
-                // answers or solutions, no module could have read them.
-                let old_metadata = match (&old_solutions, &old_answers) {
-                    (Some(solutions), _) => Some(solutions.metadata().dupe()),
-                    (None, Some(answers)) => Some(answers.bindings().metadata().dupe()),
-                    (None, None) => None,
-                };
-                if let Some(old_metadata) = old_metadata {
-                    for (class, change) in old_metadata.changed_class_rows(new_solutions.metadata())
-                    {
-                        changed.add_class_row(class, change);
+                        // Class rows: the fields each class declares and its definition facts,
+                        // which other modules read from the row rather than through an exported
+                        // key. Without old answers or solutions, no module could have read them.
+                        let old_metadata = match (&old.solutions, &old.answers) {
+                            (Some(solutions), _) => Some(solutions.metadata().dupe()),
+                            (None, Some(answers)) => Some(answers.bindings().metadata().dupe()),
+                            (None, None) => None,
+                        };
+                        if let Some(old_metadata) = old_metadata {
+                            for (class, change) in
+                                old_metadata.changed_class_rows(new_solutions.metadata())
+                            {
+                                changed.add_class_row(class, change);
+                            }
+                        }
+
+                        // Solutions diffing: compare old vs new solutions.
+                        if let Some(old_solutions) = old.solutions {
+                            old_solutions.changed_exports(&new_solutions, &mut changed);
+                        } else if let Some(old_answers) = old.answers {
+                            // The old version was computed to Answers but not Solutions.
+                            // Diff new solutions against its answers.
+                            new_solutions.changed_exports_vs_answers(&old_answers, &mut changed);
+                        }
                     }
-                }
-                if let Some(old_sol) = old_solutions {
-                    old_sol.changed_exports(&new_solutions, &mut changed);
-                } else if let Some(old_ans) = old_answers {
-                    // Old solutions were None but old exports existed — module
-                    // was previously computed to Answers but not Solutions.
-                    // Diff new solutions against old answers.
-                    new_solutions.changed_exports_vs_answers(&old_ans, &mut changed);
                 }
             }
             if !changed.is_empty() {
@@ -2283,7 +2429,7 @@ impl<'a> Transaction<'a> {
                 if !require.keep_ast() && !reporter_reads_ast {
                     // We have captured the Ast, and must have already built Exports (we do it serially),
                     // so won't need the Ast again.
-                    post.evict_ast();
+                    post.evict_ast(self.read_token());
                 }
             } else if todo == Step::Solutions {
                 if let Some(cinderx_reporter) = self.data.cinderx_reporter.as_ref() {
@@ -2295,16 +2441,16 @@ impl<'a> Transaction<'a> {
                     pysa_reporter.report_module(&module_data.handle, self);
                 }
                 if !require.keep_ast() && reporter_reads_ast {
-                    post.evict_ast();
+                    post.evict_ast(self.read_token());
                 }
                 if let Some(hook) = &self.data.solutions_hook {
                     hook(&module_data.handle, self);
                 }
-                if !require.keep_answers() || self.data.evict_answers_after_scip_hook {
+                if evict_answers {
                     // From now on we can use the solutions directly, so evict the answers.
-                    post.evict_answers();
+                    post.evict_answers(self.read_token());
                 }
-                load_result = module_data.state.get_load();
+                load_result = module_data.state.get_load(self.read_token());
             }
             if !changed.is_empty() {
                 assert!(
@@ -2466,6 +2612,7 @@ impl<'a> Transaction<'a> {
             transaction: self,
             module_data,
             deferred_deps: RefCell::new(FxHashMap::default()),
+            special_exports: RefCell::default(),
         }
     }
 
@@ -2514,7 +2661,7 @@ impl<'a> Transaction<'a> {
 
     fn lookup_export(&self, module_data: &ArcId<ModuleDataMut>) -> Arc<Exports> {
         self.demand(module_data, Step::Exports);
-        module_data.state.get_exports().unwrap()
+        module_data.state.get_exports(self.read_token()).unwrap()
     }
 
     /// Look up the location of an exported name in a module.
@@ -2531,44 +2678,38 @@ impl<'a> Transaction<'a> {
 
         match export_map.get(name)? {
             ExportLocation::ThisModule(export) => {
-                let load = module_data.state.get_load()?;
+                let load = module_data.state.get_load(self.read_token())?;
                 Some((load.module_info.dupe(), export.location))
             }
             ExportLocation::OtherModule(other_module, alias) => {
                 let actual_name = alias.as_ref().unwrap_or(name);
-                let config = module_data.config.read().dupe();
-                let other_path = self
-                    .get_cached_loader(&config, handle.importer_site_package_path())
-                    .find_import(*other_module, Some(handle.path()), Some(&self.timing))
-                    .finding()?;
-                let other_handle = self.data.state.imported_handle_with_config(
-                    handle,
-                    &config,
-                    ModuleKey::new(*other_module, &other_path),
-                );
+                let other_handle = self.import_handle(handle, *other_module, None).finding()?;
                 self.lookup_export_location(&other_handle, actual_name)
             }
         }
     }
 
     /// The `Answers` of a module, or its `Solutions` if the `Answers` were evicted, computing them
-    /// if needed. `answer_scope` retains them on the first call for the module and returns the
-    /// same ones afterwards, so borrows into them live as long as the scope.
-    fn retain_answers<'answer>(
+    /// if needed. `answer_scope` retains them on the first call for the module and keeps the same
+    /// ones afterwards, so borrows into them live as long as the scope. Returns their index in the
+    /// scope (see `AnswerScope::module_provider`).
+    fn retain_answers(
         &self,
         module_data: &ArcId<ModuleDataMut>,
-        answer_scope: &'answer AnswerScope,
-    ) -> &'answer AnswerProvider {
+        answer_scope: &AnswerScope,
+    ) -> usize {
         // Cheap if already done.
         self.demand(module_data, Step::Answers);
-        answer_scope.retain_module(module_data, || match module_data.state.get_answers() {
-            Some(answers) => AnswerProvider::Answers(answers),
-            None => AnswerProvider::Solutions(
-                module_data
-                    .state
-                    .get_solutions()
-                    .expect("answers evicted implies solutions exist"),
-            ),
+        answer_scope.retain_module(module_data, || {
+            match module_data.state.get_answers(self.read_token()) {
+                Some(answers) => AnswerProvider::Answers(answers),
+                None => AnswerProvider::Solutions(
+                    module_data
+                        .state
+                        .get_solutions(self.read_token())
+                        .expect("answers evicted implies solutions exist"),
+                ),
+            }
         })
     }
 
@@ -2602,8 +2743,27 @@ impl<'a> Transaction<'a> {
         BindingTable: TableKeyed<K, Value = BindingEntry<K>>,
         SolutionsTable: TableKeyed<K, Value = SolutionsEntry<K>>,
     {
+        let provider = answer_scope.module_provider(self.retain_answers(module_data, answer_scope));
+        self.lookup_provided_answer(|| module_data, provider, key, thread_state, answer_scope)
+    }
+
+    /// `lookup_answer_and_idx`, with the answers of the module that `answer_scope` retains. The
+    /// module itself is looked up only to solve an answer.
+    fn lookup_provided_answer<'answer, 'b, K: Solve<TransactionHandle<'b>> + Exported>(
+        &'b self,
+        module_data: impl FnOnce() -> &'b ArcId<ModuleDataMut>,
+        provider: &'answer AnswerProvider,
+        key: &K,
+        thread_state: &'answer ThreadState,
+        answer_scope: &'answer AnswerScope,
+    ) -> Option<(&'answer <K as Keyed>::Answer, Option<Idx<K>>)>
+    where
+        AnswerTable: TableKeyed<K, Value = AnswerEntry<K>>,
+        BindingTable: TableKeyed<K, Value = BindingEntry<K>>,
+        SolutionsTable: TableKeyed<K, Value = SolutionsEntry<K>>,
+    {
         let key = Hashed::new(key);
-        let answers = match self.retain_answers(module_data, answer_scope) {
+        let answers = match provider {
             AnswerProvider::Answers(answers) => answers,
             AnswerProvider::Solutions(solutions) => {
                 return solutions.get_hashed_opt(key).map(|answer| (answer, None));
@@ -2619,7 +2779,13 @@ impl<'a> Transaction<'a> {
             return Some((v, Some(idx)));
         }
 
-        // Slow path: need full solve_exported_key for computation.
+        // Slow path: need full solve_exported_key for computation. Solving a key early is work of
+        // the module's Solutions step.
+        let module_data = module_data();
+        let _timed = self
+            .module_timings
+            .as_ref()
+            .map(|t| t.time(&module_data.handle, Step::Solutions));
         let stdlib = self.get_stdlib(&module_data.handle);
         let lookup = self.lookup(module_data);
         let answer = answers.solve_exported_key(
@@ -2644,16 +2810,16 @@ impl<'a> Transaction<'a> {
     fn get_cached_loader(
         &self,
         config: &ArcId<ConfigFile>,
-        site_package_path: Option<SitePackagePath>,
+        environment: Option<ImporterEnvironment>,
     ) -> Arc<LoaderFindCache> {
-        let key = (config.dupe(), site_package_path);
+        let key = (config.dupe(), environment);
         self.data
             .updated_loaders
             .ensure(&key, || match self.readable.loaders.get(&key) {
                 Some(v) => v.dupe(),
                 None => Arc::new(LoaderFindCache::new_in_environment(
                     config,
-                    site_package_path,
+                    environment,
                     self.data.dir_cache.dupe(),
                 )),
             })
@@ -2667,7 +2833,7 @@ impl<'a> Transaction<'a> {
         handle: &Handle,
         timing: Option<&TransactionTimingCounters>,
     ) -> bool {
-        self.get_cached_loader(config, handle.importer_site_package_path())
+        self.get_cached_loader(config, handle.importer_environment())
             .find_import_for_tensor_shapes(Some(handle.path()), timing)
             .finding()
             // This is Pyrefly resolvability, not runtime importability: a
@@ -2752,6 +2918,7 @@ impl<'a> Transaction<'a> {
                 stdlib: self.get_stdlib(context),
                 thread_state: ThreadState::new(None),
                 answer_scope: AnswerScope::new(),
+                modules: RefCell::default(),
             };
             let v = Arc::new(Stdlib::new(
                 k.version(),
@@ -2790,6 +2957,8 @@ impl<'a> Transaction<'a> {
         custom_thread_pool: Option<&ThreadPool>,
     ) -> Result<(), Cancelled> {
         let run_start = Timer::start();
+        let module_timings = self.module_timings.dupe();
+        let queue_modules = module_timings.as_deref().map(|t| t.phase("Queue modules"));
 
         self.data.now.next();
 
@@ -2808,6 +2977,7 @@ impl<'a> Transaction<'a> {
         for m in &queued {
             self.data.todo.push_fifo(Step::first(), m.dupe());
         }
+        drop(queue_modules);
 
         let work_start = Timer::start();
         let cancelled = AtomicBool::new(false);
@@ -2890,11 +3060,14 @@ impl<'a> Transaction<'a> {
         require: Require,
         custom_thread_pool: Option<&ThreadPool>,
     ) -> Result<(), Cancelled> {
+        let module_timings = self.module_timings.dupe();
+        let _check = module_timings.as_deref().map(|t| t.phase("Check"));
         self.run_epochs(handles, require, custom_thread_pool)?;
         // Import cycles depend only on import statements, which the epochs do not track as
         // dependencies: an edit can add or remove a cycle without changing any export. So the
         // analysis is repeated over the whole transaction after every completed run. A cancelled
         // analysis keeps the previous one, like any other result of a cancelled run.
+        let _import_cycles = module_timings.as_deref().map(|t| t.phase("Import cycles"));
         let import_cycles = self
             .data
             .import_cycles
@@ -2913,7 +3086,10 @@ impl<'a> Transaction<'a> {
         // Compute stdlib once before the epoch loop. Stdlib is deterministic for a
         // given SysInfo and does not depend on user code, so it only needs to run once.
         let stdlib_start = Timer::start();
+        let module_timings = self.module_timings.dupe();
+        let stdlib_phase = module_timings.as_deref().map(|t| t.phase("Stdlib"));
         let stdlib_cached = self.compute_stdlib(handles);
+        drop(stdlib_phase);
         let compute_stdlib_time = stdlib_start.elapsed();
         {
             let mut stats = self.stats.lock();
@@ -3031,8 +3207,8 @@ impl<'a> Transaction<'a> {
     ) -> Option<R> {
         let module_data = self.get_module(handle);
         let lookup = self.lookup(module_data);
-        let load = module_data.state.get_load()?;
-        let answers = module_data.state.get_answers()?;
+        let load = module_data.state.get_load(self.read_token())?;
+        let answers = module_data.state.get_answers(self.read_token())?;
         let errors = ErrorCollector::new(load.module_info.dupe(), ErrorStyle::Delayed);
         let stdlib = self.get_stdlib(handle);
         let recurser = VarRecurser::new();
@@ -3110,19 +3286,8 @@ impl<'a> Transaction<'a> {
         }
         *self.data.inputs_changed.get_mut() = true;
         // Files in an `extends` chain can have any name, so they are found through the loaded
-        // configs. Many modules share each config, so collect the distinct configs first.
-        let configs = self
-            .data
-            .updated_modules
-            .iter_unordered()
-            .map(|(_, module)| module.config.read().dupe())
-            .chain(
-                self.readable
-                    .modules
-                    .values()
-                    .map(|module| module.config.dupe()),
-            )
-            .collect::<SmallSet<_>>();
+        // configs.
+        let configs = self.configs();
         let config_changed = events.iter().any(|path| {
             ConfigFile::is_watched_metadata(path)
                 || configs
@@ -3375,109 +3540,6 @@ impl<'a> Transaction<'a> {
         );
     }
 
-    pub(crate) fn report_timings(&mut self, path: &Path) -> anyhow::Result<()> {
-        let mut file = BufWriter::new(File::create(path)?);
-        writeln!(file, "Module,Step,Seconds")?;
-        file.flush()?;
-
-        // Ensure all committed modules are in self.data, so we can iterate one list
-        for h in self.readable.modules.keys() {
-            self.get_module(h);
-        }
-
-        if let Some(subscriber) = &self.data.subscriber {
-            // Start everything so we have the right size progress bar.
-            for h in self.data.updated_modules.keys() {
-                subscriber.start_work(h);
-            }
-        }
-        let mut timings: SmallMap<String, f32> = SmallMap::new();
-        for m in self.data.updated_modules.values() {
-            let mut write = |step: &dyn Display, start: Instant| -> anyhow::Result<()> {
-                let duration = start.elapsed().as_secs_f32();
-                let step = step.to_string();
-                writeln!(file, "{},{step},{duration}", m.handle.module())?;
-                // Always flush, so if a user aborts we get the timings thus-far
-                file.flush()?;
-                *timings.entry(step).or_default() += duration;
-                Ok(())
-            };
-
-            let m = self.get_module(&m.handle);
-            let alt = StepsMut::new_loaded(m.state.get_load().unwrap());
-            let require = m.state.require();
-            let stdlib = self.get_stdlib(&m.handle);
-            let config = m.config.read();
-            let ctx = Context {
-                require,
-                module: m.handle.module(),
-                path: m.handle.path(),
-                sys_info: m.handle.sys_info(),
-                memory: &self.memory_lookup(),
-                uniques: &self.data.state.uniques,
-                stdlib: &stdlib,
-                lookup: &self.lookup(m),
-                check_unannotated_defs: config.check_unannotated_defs(m.handle.path()),
-                infer_return_types: config.infer_return_types(m.handle.path()),
-                class_decorator_behavior: config.class_decorator_behavior(m.handle.path()),
-                infer_with_first_use: config.infer_with_first_use(m.handle.path()),
-                // This is a one-shot timing/diagnostic dump, so we intentionally do not
-                // store the bit on `module_data` (no later dirty.find() re-check applies).
-                tensor_shapes: self.tensor_shapes_available(&config, &m.handle, None),
-                use_shape_comments_and_stubs: config.use_shape_comments_and_stubs(),
-                strict_callable_subtyping: config.strict_callable_subtyping(m.handle.path()),
-                strict_partial_subtyping: config.strict_partial_subtyping(m.handle.path()),
-                legacy_overload_expansion: config.legacy_overload_expansion(m.handle.path()),
-                legacy_generator_send_type: config.legacy_generator_send_type(m.handle.path()),
-                treat_all_caps_as_final: config.treat_all_caps_as_final(m.handle.path()),
-                infer_param_types_from_docstring: config
-                    .infer_param_types_from_docstring(m.handle.path()),
-                reveal_type_qualified_names: config.reveal_type_qualified_names,
-                recursion_limit_config: config.recursion_limit_config(),
-                pysa_context: None,
-                cinderx_enabled: false,
-                timing: None,
-            };
-            while let Some(step) = alt.next_step() {
-                let start = Instant::now();
-                alt.compute(step, &ctx);
-                write(&step, start)?;
-                if step == Step::Exports {
-                    let start = Instant::now();
-                    let exports = alt.get_exports().unwrap();
-                    exports.wildcard(ctx.lookup);
-                    exports.exports(ctx.lookup);
-                    write(&"Exports-force", start)?;
-                }
-            }
-            if let Some(subscriber) = &self.data.subscriber {
-                subscriber.finish_work(self, &m.handle, &alt.get_load().unwrap(), false);
-            }
-        }
-        self.data.subscriber = None; // Finalize the progress bar before printing to stderr
-
-        fn line_key(x: &str) -> Option<(u64, &str)> {
-            let (_, x) = x.rsplit_once(',')?;
-            let (whole, frac) = x.split_once('.').unwrap_or((x, ""));
-            Some((whole.parse::<u64>().unwrap_or(u64::MAX), frac))
-        }
-
-        // Often what the person wants is what is taking most time, so sort that way.
-        // But sometimes they abort, so we can't just buffer the results in memory.
-        file.flush()?;
-        drop(file);
-        let contents = fs_anyhow::read_to_string(path)?;
-        let mut lines = contents.lines().collect::<Vec<_>>();
-        lines.sort_by_cached_key(|x| line_key(x));
-        lines.reverse();
-        fs_anyhow::write(path, lines.join("\n") + "\n")?;
-
-        for (step, duration) in timings {
-            info!("Step {step} took {duration:.3} seconds");
-        }
-        Ok(())
-    }
-
     /// Return the forward dependencies for each module in `handles`, filtered to
     /// only include dependencies that also appear in `handles`.
     /// Each entry maps a module's absolute filesystem path to the list of absolute
@@ -3550,7 +3612,7 @@ impl<'a> Transaction<'a> {
         self.demand(module_data, Step::last());
         module_data
             .state
-            .get_solutions()
+            .get_solutions(self.read_token())
             .expect("solutions must exist after demand")
             .pysa_solutions()
             .expect("pysa_solutions must exist when pysa reporting is enabled")
@@ -3566,7 +3628,7 @@ impl<'a> Transaction<'a> {
         self.demand(module_data, Step::last());
         let solutions = module_data
             .state
-            .get_solutions()
+            .get_solutions(self.read_token())
             .expect("solutions must exist after demand");
         if let Some(cinderx_solutions) = solutions.cinderx_solutions() {
             return cinderx_solutions.clone();
@@ -3597,10 +3659,25 @@ pub(crate) struct TransactionTypeEnv<'a> {
     stdlib: Arc<Stdlib>,
     thread_state: ThreadState,
     answer_scope: Box<AnswerScope>,
+    /// The modules the env has looked up. A `RefCell`, so an env is never shared across threads.
+    modules: RefCell<FxHashMap<ExactModuleKey, EnvModule>>,
+}
+
+/// What a `TransactionTypeEnv` remembers of a module.
+struct EnvModule {
+    /// The handle depends only on the module, the importer and the configs of the transaction and
+    /// its state, none of which change while the env borrows the transaction: configs change only
+    /// through `&mut Transaction` (`invalidate_config`), and the transaction holds its state's
+    /// read lock.
+    handle: Handle,
+    /// The index of the answers that the env's `answer_scope` retains for the module, once something
+    /// reads them. The scope keeps the same answers for a module as long as it lives, so every read
+    /// finds them there, even if the module is rebuilt meanwhile.
+    answers: Option<usize>,
 }
 
 impl<'a> TransactionTypeEnv<'a> {
-    /// An answer of `module`, which declares a type parameter that a type refers to.
+    /// An answer of `module`, which declares something that a type refers to.
     fn lookup_in_declaring_module<K: Solve<TransactionHandle<'a>> + Exported>(
         &self,
         module: ModuleKey,
@@ -3611,12 +3688,33 @@ impl<'a> TransactionTypeEnv<'a> {
         BindingTable: TableKeyed<K, Value = BindingEntry<K>>,
         SolutionsTable: TableKeyed<K, Value = SolutionsEntry<K>>,
     {
-        self.transaction.lookup_answer(
-            self.transaction.get_module(&self.module_handle(module)),
-            key,
-            &self.thread_state,
-            &self.answer_scope,
-        )
+        self.transaction
+            .lookup_provided_answer(
+                || self.transaction.get_module(&self.module_handle(module)),
+                self.module_answers(module),
+                key,
+                &self.thread_state,
+                &self.answer_scope,
+            )
+            .map(|(answer, _)| answer)
+    }
+
+    /// The answers of `module`, which `answer_scope` retains.
+    fn module_answers(&self, module: ModuleKey) -> &AnswerProvider {
+        let key = module.exact();
+        let known = self.modules.borrow().get(&key).and_then(|x| x.answers);
+        let index = known.unwrap_or_else(|| {
+            let handle = self.module_handle(module);
+            let index = self
+                .transaction
+                .retain_answers(self.transaction.get_module(&handle), &self.answer_scope);
+            let answers = Some(index);
+            self.modules
+                .borrow_mut()
+                .insert(key, EnvModule { handle, answers });
+            index
+        });
+        self.answer_scope.module_provider(index)
     }
 }
 
@@ -3629,14 +3727,13 @@ impl TypeEnv for TransactionTypeEnv<'_> {
     /// returns the same row.
     fn class_def<'b>(&'b self, cls: &'b Class) -> &'b ClassDef {
         &self
-            .metadata(&self.class_handle(cls))
+            .metadata(cls.module_key())
             .get_class_or_placeholder(cls.index())
             .def
     }
 
     fn declaration(&self, module: ModuleKey, id: DeclarationId) -> &DeclarationRow {
-        self.metadata(&self.module_handle(module))
-            .get_declaration_or_placeholder(id)
+        self.metadata(module).get_declaration_or_placeholder(id)
     }
 
     fn sentinel_name(&self, sentinel: &Sentinel) -> &Name {
@@ -3653,13 +3750,12 @@ impl TypeEnv for TransactionTypeEnv<'_> {
 
     /// Reads the row like `class_def`.
     fn func_def<'b>(&'b self, id: &'b FuncDefId) -> &'b FuncDef {
-        self.metadata(&self.module_handle(id.module_key()))
+        self.metadata(id.module_key())
             .get_function_or_placeholder(id.def_index())
     }
 
     fn type_alias_def(&self, module: ModuleKey, index: TypeAliasIndex) -> &TypeAliasDef {
-        self.metadata(&self.module_handle(module))
-            .get_type_alias_or_placeholder(index)
+        self.metadata(module).get_type_alias_or_placeholder(index)
     }
 
     fn raw_monomorphic_alias_body(&self, alias: &TypeAliasRef) -> Option<&Type> {
@@ -3674,20 +3770,14 @@ impl TypeEnv for TransactionTypeEnv<'_> {
         }
     }
 
-    fn class_tparams<'b>(&'b self, cls: &'b Class) -> &'b TParams {
+    fn class_tparams<'b>(&'b self, cls: &'b Class) -> &'b Arc<TParams> {
         if !cls.has_tparams(self) {
-            return TParams::empty_ref();
+            return TParams::empty_arc();
         }
         // There is no answer only if the class's module was rebuilt without this class, in which
         // case the solver also treats the class as having no type parameters.
-        self.transaction
-            .lookup_answer(
-                self.transaction.get_module(&self.class_handle(cls)),
-                &KeyTParams(cls.index()),
-                &self.thread_state,
-                &self.answer_scope,
-            )
-            .map_or(TParams::empty_ref(), |tparams| &**tparams)
+        self.lookup_in_declaring_module(cls.module_key(), &KeyTParams(cls.index()))
+            .unwrap_or(TParams::empty_arc())
     }
 
     fn declared_restriction<'b>(&'b self, decl: &'b TParamDecl) -> &'b Restriction {
@@ -3707,27 +3797,26 @@ impl TypeEnv for TransactionTypeEnv<'_> {
 }
 
 impl TransactionTypeEnv<'_> {
-    /// The binding metadata of the module of `handle`, from its `Answers` or `Solutions`, which
-    /// `answer_scope` retains.
-    fn metadata(&self, handle: &Handle) -> &BindingsMetadata {
-        let module_data = self.transaction.get_module(handle);
-        match self
-            .transaction
-            .retain_answers(module_data, &self.answer_scope)
-        {
+    /// The binding metadata of `module`, from its `Answers` or `Solutions`, which `answer_scope`
+    /// retains.
+    pub(crate) fn metadata(&self, module: ModuleKey) -> &BindingsMetadata {
+        match self.module_answers(module) {
             AnswerProvider::Answers(answers) => answers.bindings().metadata(),
             AnswerProvider::Solutions(solutions) => solutions.metadata(),
         }
     }
 
-    /// The handle of the module that defines `cls` (see `module_handle`).
-    fn class_handle(&self, cls: &Class) -> Handle {
-        self.module_handle(cls.module_key())
-    }
-
     /// The handle of `module`, as imported by the module of this env.
-    fn module_handle(&self, module: ModuleKey) -> Handle {
-        self.transaction.imported_handle(&self.handle, module)
+    pub(crate) fn module_handle(&self, module: ModuleKey) -> Handle {
+        self.modules
+            .borrow_mut()
+            .entry(module.exact())
+            .or_insert_with(|| EnvModule {
+                handle: self.transaction.imported_handle(&self.handle, module),
+                answers: None,
+            })
+            .handle
+            .dupe()
     }
 }
 
@@ -3746,6 +3835,10 @@ pub(crate) struct TransactionHandle<'a> {
     /// target's handle again.
     /// Entries are removed only when the handle is dropped.
     deferred_deps: RefCell<FxHashMap<ExactModuleKey, DeferredDeps<'a>>>,
+    /// Repeated calls to an imported function ask the same question about its identity.
+    /// The first lookup records dependencies on every re-export in the chain. Both the
+    /// result and those dependencies are good for the lifetime of this step.
+    special_exports: RefCell<FxHashMap<(ModuleName, Name), Option<SpecialExport>>>,
 }
 
 /// Dependencies of a `TransactionHandle`'s module on one target module, not yet
@@ -3867,14 +3960,18 @@ impl<'a> TransactionHandle<'a> {
             self.transaction.demand(module_data, Step::Answers);
             let metadata = module_data
                 .state
-                .with_answers(|answers| answers.map(|answers| answers.bindings().metadata().dupe()))
+                .with_answers(self.transaction.read_token(), |answers| {
+                    answers.map(|answers| answers.bindings().metadata().dupe())
+                })
                 .unwrap_or_else(|| {
-                    module_data.state.with_solutions(|solutions| {
-                        solutions
-                            .expect("answers evicted implies solutions exist")
-                            .metadata()
-                            .dupe()
-                    })
+                    module_data
+                        .state
+                        .with_solutions(self.transaction.read_token(), |solutions| {
+                            solutions
+                                .expect("answers evicted implies solutions exist")
+                                .metadata()
+                                .dupe()
+                        })
                 });
             ModuleRows {
                 metadata,
@@ -3973,22 +4070,22 @@ impl<'a> TransactionHandle<'a> {
         }
         let fi_start = Timer::start();
         let config = self.module_data.config.read().dupe();
-        let finding = self
+        let loader = self
             .transaction
-            .get_cached_loader(
-                &config,
-                self.module_data.handle.importer_site_package_path(),
-            )
+            .get_cached_loader(&config, self.module_data.handle.importer_environment());
+        let finding = loader
             .find_import(
                 module,
                 Some(self.module_data.handle.path()),
                 Some(self.transaction.timing()),
             )
             .map(|path| {
-                self.transaction.data.state.imported_handle_with_config(
+                self.transaction.import_handle_at(
                     &self.module_data.handle,
                     &config,
-                    ModuleKey::new(module, &path),
+                    &loader,
+                    module,
+                    &path,
                 )
             });
         let fi_ns = fi_start.elapsed().as_nanos() as u64;
@@ -4003,6 +4100,49 @@ impl<'a> TransactionHandle<'a> {
         let mut imports = self.module_data.imports.write();
         Arc::make_mut(&mut imports).insert(module, finding.dupe());
         finding
+    }
+
+    fn resolve_special_export(
+        &self,
+        mut module: ModuleName,
+        mut name: Name,
+    ) -> Option<SpecialExport> {
+        let mut seen = FxHashSet::default();
+
+        loop {
+            let next = self.with_exports(
+                module,
+                |exports, lookup| match exports.exports(lookup).get(&name)? {
+                    ExportLocation::ThisModule(export) => {
+                        Some(ExportStep::Resolved(export.special_export))
+                    }
+                    ExportLocation::OtherModule(other_module, original_name) => {
+                        Some(ExportStep::Redirect(*other_module, original_name.clone()))
+                    }
+                },
+                ModuleDep::IsSpecialExport(name.clone()),
+            )??;
+
+            match next {
+                ExportStep::Resolved(special) => return special,
+                ExportStep::Redirect(other_module, original_name) => {
+                    // Only redirects can form cycles. Re-entering a module under a
+                    // different name is not a cycle.
+                    if !seen.insert((module, name.clone())) {
+                        return None;
+                    }
+                    if let Some(original_name) = original_name {
+                        name = original_name;
+                    }
+                    module = other_module;
+                    if let Some(special) = SpecialExport::new(&name)
+                        && special.defined_in(module)
+                    {
+                        return Some(special);
+                    }
+                }
+            }
+        }
     }
 
     /// Helper to get exports for a module with the correct lookup context.
@@ -4024,6 +4164,7 @@ impl<'a> TransactionHandle<'a> {
             transaction: self.transaction,
             module_data,
             deferred_deps: RefCell::new(FxHashMap::default()),
+            special_exports: RefCell::default(),
         };
         Some(f(&exports, &lookup))
     }
@@ -4044,12 +4185,15 @@ impl<'a> TransactionHandle<'a> {
         // They do not establish new dependencies.
         let module_data = self.transaction.get_imported_module(&calc_id.0);
 
-        if let Some(answers) = module_data.state.get_answers() {
+        if let Some(answers) = module_data.state.get_answers(self.transaction.read_token()) {
             TargetAnswers::Available {
                 answers,
                 module_data,
             }
-        } else if module_data.state.get_solutions().is_some()
+        } else if module_data
+            .state
+            .get_solutions(self.transaction.read_token())
+            .is_some()
             && module_data.state.last_step() == Some(Step::Solutions)
         {
             // The target module's Answers have been evicted, but Solutions
@@ -4195,6 +4339,13 @@ enum ExportStep<T> {
 }
 
 impl<'a> LookupExport for TransactionHandle<'a> {
+    fn time_exports(&self) -> Option<TimingScope<'_>> {
+        self.transaction
+            .module_timings
+            .as_ref()
+            .map(|t| t.time(&self.module_data.handle, Step::Exports))
+    }
+
     fn export_exists(&self, module: ModuleName, name: &Name) -> bool {
         self.with_exports(
             module,
@@ -4259,6 +4410,28 @@ impl<'a> LookupExport for TransactionHandle<'a> {
         )
     }
 
+    fn get_every_export(&self, module: ModuleName) -> Option<SmallSet<Name>> {
+        self.with_exports(
+            module,
+            |exports, lookup| {
+                exports
+                    .exports(lookup)
+                    .keys()
+                    .cloned()
+                    .collect::<SmallSet<Name>>()
+            },
+            ModuleDep::EveryExport,
+        )
+    }
+
+    fn defined_names(&self, module: ModuleName) -> Option<SmallSet<Name>> {
+        self.with_exports(
+            module,
+            |exports, _lookup| exports.defined_names(),
+            ModuleDep::DefinedNames,
+        )
+    }
+
     fn get_deprecated(&self, mut module: ModuleName, name: &Name) -> Option<Deprecation> {
         let mut seen = HashSet::new();
         let mut name = name.clone();
@@ -4309,7 +4482,11 @@ impl<'a> LookupExport for TransactionHandle<'a> {
     fn is_implicit_reexport(&self, module: ModuleName, name: &Name) -> bool {
         self.with_exports(
             module,
-            |exports, _lookup| exports.is_implicit_reexport(name),
+            // A partial file's name from the module beneath it keeps its status there.
+            |exports, lookup| match exports.upstream_of(name, lookup) {
+                Some(upstream) => lookup.is_implicit_reexport(upstream, name),
+                None => exports.is_implicit_reexport(name),
+            },
             ModuleDep::IsImplicitReexport(name.clone()),
         )
         .unwrap_or(false)
@@ -4326,46 +4503,19 @@ impl<'a> LookupExport for TransactionHandle<'a> {
         )?
     }
 
-    fn is_special_export(&self, mut module: ModuleName, name: &Name) -> Option<SpecialExport> {
-        let mut seen = HashSet::new();
-        let mut name = name.clone();
-
-        loop {
-            if let Some(special) = SpecialExport::new(&name)
-                && special.defined_in(module)
-            {
-                return Some(special);
-            }
-
-            // A chain may pass through a module more than once under different
-            // names, so only a repeated (module, name) pair is a real cycle.
-            if !seen.insert((module, name.clone())) {
-                return None;
-            }
-
-            let next = self.with_exports(
-                module,
-                |exports, lookup| match exports.exports(lookup).get(&name)? {
-                    ExportLocation::ThisModule(export) => {
-                        Some(ExportStep::Resolved(export.special_export))
-                    }
-                    ExportLocation::OtherModule(other_module, original_name) => {
-                        Some(ExportStep::Redirect(*other_module, original_name.clone()))
-                    }
-                },
-                ModuleDep::IsSpecialExport(name.clone()),
-            )??;
-
-            match next {
-                ExportStep::Resolved(special) => return special,
-                ExportStep::Redirect(other_module, original_name) => {
-                    if let Some(original_name) = original_name {
-                        name = original_name.clone();
-                    }
-                    module = other_module;
-                }
-            }
+    fn is_special_export(&self, module: ModuleName, name: &Name) -> Option<SpecialExport> {
+        if let Some(special) = SpecialExport::new(name)
+            && special.defined_in(module)
+        {
+            return Some(special);
         }
+        let key = (module, name.clone());
+        if let Some(result) = self.special_exports.borrow().get(&key) {
+            return *result;
+        }
+        let result = self.resolve_special_export(module, name.clone());
+        self.special_exports.borrow_mut().insert(key, result);
+        result
     }
 
     fn export_origin(&self, mut module: ModuleName, name: &Name) -> ExportOrigin {
@@ -4444,10 +4594,7 @@ impl<'a> LookupAnswer for TransactionHandle<'a> {
             return Vec::new();
         }
         self.transaction
-            .get_cached_loader(
-                &config,
-                self.module_data.handle.importer_site_package_path(),
-            )
+            .get_cached_loader(&config, self.module_data.handle.importer_environment())
             .check_django_model_modules(
                 self.transaction.config_finder(),
                 self.module_data.handle.path(),
@@ -4838,12 +4985,9 @@ impl State {
 
     /// `Transaction::imported_handle`, for a caller that has already read the importer's config.
     ///
-    /// A module under the importer's site-package path whose own config has a different
-    /// site-package path is checked in the importer's Python environment: it keeps its own config,
-    /// and resolves its imports with the importer's site-package path in place of its own. A module outside a config, such as one in a virtual
-    /// environment elsewhere, has the default config, so it is checked this way too. Every other
-    /// module keeps a plain handle, so a module whose own config already uses the importer's
-    /// site-package path is checked only once.
+    /// A module under the importer's site-package path, or a bundled third-party stub, keeps its
+    /// own config but resolves its imports with the importer's site-package path. If the two paths
+    /// are already equal, it gets a plain handle, so that it is checked only once.
     fn imported_handle_with_config(
         &self,
         importer: &Handle,
@@ -4853,23 +4997,30 @@ impl State {
         let handle = Handle::from_key(module, importer.sys_info().dupe());
         // The importer's site-package path: the one on its handle if it is itself checked in an
         // importer's environment, or its config's otherwise.
-        let importer_env = importer.importer_site_package_path();
+        let importer_env = importer.importer_environment();
         let importer_site_package_path = || match &importer_env {
-            Some(site_package_path) => Either::Left(site_package_path.paths().iter()),
+            Some(environment) => Either::Left(environment.site_package_path().iter()),
             None => Either::Right(importer_config.site_package_path()),
         };
+        // A bundled stub has no location in the importer's environment, and its own config can have
+        // an empty site-package path, so it could not import installed packages without this.
+        let is_bundled_third_party_stub = matches!(
+            handle.path().details(),
+            ModulePathDetails::BundledTypeshedThirdParty(_)
+                | ModulePathDetails::BundledThirdParty(_)
+        );
         let in_importer_site_packages =
             importer_site_package_path().any(|dir| handle.path().as_path().starts_with(dir));
-        if in_importer_site_packages
+        if (is_bundled_third_party_stub || in_importer_site_packages)
             && !self
                 .get_config(&handle)
                 .site_package_path()
                 .eq(importer_site_package_path())
         {
-            let site_package_path = importer_env.unwrap_or_else(|| {
-                SitePackagePath::new(importer_config.site_package_path().cloned().collect())
+            let environment = importer_env.unwrap_or_else(|| {
+                ImporterEnvironment::new(importer_config.site_package_path().cloned().collect())
             });
-            handle.with_importer_site_package_path(Some(site_package_path))
+            handle.with_importer_environment(Some(environment))
         } else {
             handle
         }
@@ -4937,6 +5088,7 @@ impl State {
             sub_task_telemetry: None,
             timing: Default::default(),
             demand_collector: None,
+            module_timings: None,
             data: TransactionData {
                 state: self,
                 stdlib,
@@ -4960,6 +5112,40 @@ impl State {
                 evict_answers_after_scip_hook: false,
                 import_cycles,
             },
+        }
+    }
+
+    /// Prepare a single in-memory module for a binding microbenchmark. Keep the
+    /// transaction alive until after the sample, without draining the solve queue.
+    #[doc(hidden)]
+    pub fn prepare_binding_benchmark(
+        &self,
+        handle: &Handle,
+        code: Arc<FileContents>,
+        require: Require,
+    ) -> impl Fn() -> usize + '_ {
+        let mut t = if require.keep_index() {
+            self.transaction()
+        } else {
+            self.new_one_shot_transaction(Require::Exports)
+        };
+        t.set_memory(vec![(handle.path().as_path().to_owned(), Some(code))]);
+        t.compute_stdlib(slice::from_ref(handle));
+        t.data.now.next();
+        let (module, fresh) = t.get_module_ex(handle, require);
+        assert!(fresh, "expected a fresh benchmark module");
+        t.demand(module, Step::Exports);
+        let module = module.dupe();
+        move || {
+            assert!(module.state.get_answers(t.read_token()).is_none());
+            t.demand(&module, Step::Answers);
+            module
+                .state
+                .get_answers(t.read_token())
+                .expect("module was bound")
+                .bindings()
+                .keys::<Key>()
+                .len()
         }
     }
 
@@ -5045,6 +5231,7 @@ impl State {
                     sub_task_telemetry: _,
                     timing,
                     demand_collector: _,
+                    module_timings: _,
                     data:
                         TransactionData {
                             stdlib,
@@ -5216,9 +5403,56 @@ mod tests {
     use pyrefly_types::def_path::DefPath;
     use ruff_python_ast::name::Name;
 
+    use crate::binding::binding::AnyExportedKey;
+    use crate::binding::binding::KeyExport;
     use crate::state::state::ClassRead;
     use crate::state::state::ClassReadLog;
     use crate::state::state::ClassReads;
+    use crate::state::state::ModuleChanges;
+    use crate::state::state::ModuleDep;
+    use crate::state::state::ModuleDeps;
+    use crate::state::state::NameDep;
+
+    #[test]
+    fn test_name_set_dependency() {
+        let change = |dep: NameDep| {
+            let mut changes = ModuleChanges::default();
+            changes.0.names.insert(Name::new_static("x"), dep);
+            changes
+        };
+        for dep in [ModuleDep::DefinedNames, ModuleDep::EveryExport] {
+            let mut deps = ModuleDeps::default();
+            deps.add_dep(dep);
+            assert!(
+                deps.invalidated_by(&change(NameDep::default())),
+                "adding or removing a name changes which names the module defines or exports"
+            );
+            assert!(!deps.invalidated_by(&change(NameDep {
+                metadata: false,
+                type_: true,
+            })));
+            assert!(!deps.invalidated_by(&change(NameDep {
+                metadata: true,
+                type_: false,
+            })));
+        }
+    }
+
+    #[test]
+    fn test_type_change_keeps_added_name() {
+        // The exports diff records `x` as added, and the solutions diff then sees `KeyExport(x)`
+        // on both sides with different types, as when a star-imported `x` becomes a definition.
+        let x = Name::new_static("x");
+        let mut changes = ModuleChanges::default();
+        changes.0.names.insert(x.clone(), NameDep::default());
+        changes.add_key(AnyExportedKey::KeyExport(KeyExport(x)));
+        let mut deps = ModuleDeps::default();
+        deps.add_dep(ModuleDep::DefinedNames);
+        assert!(
+            deps.invalidated_by(&changes),
+            "a type change must not hide that the module now defines `x`"
+        );
+    }
 
     #[test]
     fn test_class_reads() {

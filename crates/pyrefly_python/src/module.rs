@@ -14,7 +14,6 @@ use dupe::Dupe;
 use pyrefly_util::arc_id::ArcId;
 use pyrefly_util::lined_buffer::DisplayPos;
 use pyrefly_util::lined_buffer::DisplayRange;
-use pyrefly_util::lined_buffer::LineNumber;
 use pyrefly_util::lined_buffer::LinedBuffer;
 use ruff_notebook::Notebook;
 use ruff_python_ast::PySourceType;
@@ -49,20 +48,27 @@ pub struct Module(ArcId<ModuleInner>);
 
 #[derive(Debug, Clone)]
 struct ModuleInner {
-    name: ModuleName,
-    path: ModulePath,
     key: ModuleKey,
     ignore: OnceLock<Ignore>,
     is_generated: bool,
     contents: LinedBuffer,
-    notebook: Option<Arc<Notebook>>,
+    kind: SourceKind,
+}
+
+/// The kind of source that a module's contents came from.
+#[derive(Debug, Clone)]
+enum SourceKind {
+    Python,
+    /// IPython source that is not divided into cells, such as the input of a console.
+    IPython,
+    Notebook(Arc<Notebook>),
 }
 
 impl Debug for Module {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Module")
-            .field("name", &self.0.name)
-            .field("path", &self.0.path)
+            .field("name", &self.0.key.name())
+            .field("path", self.0.key.path())
             .finish_non_exhaustive()
     }
 }
@@ -70,31 +76,39 @@ impl Debug for Module {
 impl Module {
     /// Create a new Module. Will NOT read the `path`, but use the value from `contents` instead.
     pub fn new(name: ModuleName, path: ModulePath, contents: Arc<String>) -> Self {
-        let is_generated = contents.contains(GENERATED_TOKEN);
-        let contents = LinedBuffer::new(contents);
-        Self(ArcId::new(ModuleInner {
-            name,
-            key: ModuleKey::new(name, &path),
-            path,
-            ignore: OnceLock::new(),
-            is_generated,
-            contents,
-            notebook: None,
-        }))
+        Self::from_key(ModuleKey::new(name, &path), contents)
+    }
+
+    /// Create the module with `key`. Will NOT read the key's path, but use the value from
+    /// `contents` instead.
+    pub fn from_key(key: ModuleKey, contents: Arc<String>) -> Self {
+        Self::from_parts(key, contents, SourceKind::Python)
+    }
+
+    /// Create the module with `key`, whose `contents` may use IPython syntax.
+    pub fn ipython_from_key(key: ModuleKey, contents: Arc<String>) -> Self {
+        Self::from_parts(key, contents, SourceKind::IPython)
     }
 
     pub fn new_notebook(name: ModuleName, path: ModulePath, notebook: Arc<Notebook>) -> Self {
-        let contents: Arc<String> = Arc::from(notebook.source_code().to_owned());
+        Self::notebook_from_key(ModuleKey::new(name, &path), notebook)
+    }
+
+    /// Create the notebook module with `key`.
+    pub fn notebook_from_key(key: ModuleKey, notebook: Arc<Notebook>) -> Self {
+        let contents = Arc::from(notebook.source_code().to_owned());
+        Self::from_parts(key, contents, SourceKind::Notebook(notebook))
+    }
+
+    fn from_parts(key: ModuleKey, contents: Arc<String>, kind: SourceKind) -> Self {
         let is_generated = contents.contains(GENERATED_TOKEN);
         let contents = LinedBuffer::new(contents);
         Self(ArcId::new(ModuleInner {
-            name,
-            key: ModuleKey::new(name, &path),
-            path,
+            key,
             ignore: OnceLock::new(),
             is_generated,
             contents,
-            notebook: Some(notebook),
+            kind,
         }))
     }
 
@@ -175,19 +189,20 @@ impl Module {
     }
 
     pub fn path(&self) -> &ModulePath {
-        &self.0.path
+        self.0.key.path()
     }
 
     pub fn is_notebook(&self) -> bool {
-        self.0.notebook.is_some()
+        self.notebook().is_some()
     }
 
     /// Whether top-level `await`, `async for`, and `async with` are permitted in
-    /// this module. True for Jupyter notebooks (`.ipynb`) and for shebang-based
-    /// `.py` notebooks (files with a `--kernel <name>` shebang), since both
-    /// runtimes evaluate top-level code in an implicit async context.
+    /// this module. True for Jupyter notebooks (`.ipynb`), for other IPython
+    /// source, and for shebang-based `.py` notebooks (files with a
+    /// `--kernel <name>` shebang), since these runtimes evaluate top-level code
+    /// in an implicit async context.
     pub fn allows_top_level_await(&self) -> bool {
-        self.is_notebook() || is_notebook_shebang(self.0.contents.contents())
+        self.source_type().is_ipynb() || is_notebook_shebang(self.0.contents.contents())
     }
 
     pub fn is_generated(&self) -> bool {
@@ -199,18 +214,13 @@ impl Module {
     }
 
     pub fn name(&self) -> ModuleName {
-        self.0.name
+        self.0.key.name()
     }
 
     pub fn key(&self) -> ModuleKey {
         self.0.key
     }
 
-    /// The strongest suppression effect of any comment on a line the diagnostic
-    /// spans. A diagnostic that covers several physical lines, such as a
-    /// multi-line call, is suppressed by a comment on any of them; the
-    /// unused-ignore accounting counts every spanned line as covered, so the two
-    /// agree on which comments are doing work.
     pub fn suppression_effect(
         &self,
         source_range: &DisplayRange,
@@ -218,22 +228,12 @@ impl Module {
         enabled_ignores: &SmallSet<Tool>,
         type_ignore_unknown_tag_behavior: TypeIgnoreUnknownTagBehavior,
     ) -> SuppressionEffect {
-        let ignore = self.ignore();
-        let mut effect = SuppressionEffect::None;
-        for line in source_range.start.line_within_file().to_zero_indexed()
-            ..=source_range.end.line_within_file().to_zero_indexed()
-        {
-            effect = effect.max(ignore.suppression_effect(
-                LineNumber::from_zero_indexed(line),
-                error_kind,
-                enabled_ignores,
-                type_ignore_unknown_tag_behavior,
-            ));
-            if effect == SuppressionEffect::Suppress {
-                break;
-            }
-        }
-        effect
+        self.ignore().suppression_effect(
+            source_range.start.line_within_file(),
+            error_kind,
+            enabled_ignores,
+            type_ignore_unknown_tag_behavior,
+        )
     }
 
     /// Initialize suppressions from the tokens produced by the canonical parse.
@@ -255,14 +255,18 @@ impl Module {
     }
 
     pub fn notebook(&self) -> Option<&Notebook> {
-        self.0.notebook.as_deref()
+        match &self.0.kind {
+            SourceKind::Notebook(notebook) => Some(notebook),
+            SourceKind::Python | SourceKind::IPython => None,
+        }
     }
 
+    /// The syntax to parse this module with. `PySourceType::Ipynb` means IPython
+    /// syntax, which does not imply that the module is a notebook.
     pub fn source_type(&self) -> PySourceType {
-        if self.is_notebook() {
-            PySourceType::Ipynb
-        } else {
-            PySourceType::Python
+        match &self.0.kind {
+            SourceKind::Python => PySourceType::Python,
+            SourceKind::IPython | SourceKind::Notebook(_) => PySourceType::Ipynb,
         }
     }
 }
@@ -332,6 +336,17 @@ mod tests {
             "shebang-based .py notebook is not an .ipynb notebook"
         );
         assert_eq!(module.source_type(), PySourceType::Python);
+    }
+
+    #[test]
+    fn test_ipython_module_is_not_a_notebook() {
+        let module = Module::ipython_from_key(
+            py_module("").key(),
+            Arc::new("!pwd\nawait f()\n".to_owned()),
+        );
+        assert_eq!(module.source_type(), PySourceType::Ipynb);
+        assert!(module.allows_top_level_await());
+        assert!(!module.is_notebook());
     }
 
     #[test]

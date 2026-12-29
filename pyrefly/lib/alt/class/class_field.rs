@@ -21,7 +21,6 @@ use pyrefly_derive::VisitMut;
 use pyrefly_graph::index::Idx;
 use pyrefly_python::ast::Ast;
 use pyrefly_python::dunder;
-use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_path::ModuleStyle;
 use pyrefly_types::annotation::Annotation;
 use pyrefly_types::annotation::Qualifier;
@@ -57,6 +56,7 @@ use pyrefly_types::quantified::QuantifiedOrigin;
 use pyrefly_types::read_only::IsFinalVariableInitialized;
 use pyrefly_types::read_only::ReadOnlyReason;
 use pyrefly_types::simplify::unions;
+use pyrefly_types::type_var::PreInferenceVariance;
 use pyrefly_types::type_var::Restriction;
 use pyrefly_types::typed_dict::TypedDictField;
 use pyrefly_types::types::AnyStyle;
@@ -99,13 +99,15 @@ use crate::alt::attr::ClassBase;
 use crate::alt::attr::NoAccessReason;
 use crate::alt::call::CallTargetLookup;
 use crate::alt::callable::AnyTypeSite;
+use crate::alt::class::attrs::attrs_setattr_frozen;
+use crate::alt::class::attrs::is_attrs_function;
+use crate::alt::class::pydantic::pydantic_read_only_reason;
 use crate::alt::types::class_bases::ClassBases;
 use crate::alt::types::class_metadata::ClassMetadata;
 use crate::alt::types::class_metadata::DataclassKind;
 use crate::alt::types::class_metadata::DataclassMetadata;
 use crate::alt::types::instance::Instance;
 use crate::alt::types::instance::InstanceKind;
-use crate::alt::types::pydantic::PydanticModelKind;
 use crate::binding::binding::Binding;
 use crate::binding::binding::BindingAnnotation;
 use crate::binding::binding::ClassFieldDefinition;
@@ -348,10 +350,18 @@ pub(crate) struct Descriptor {
 
 #[derive(Clone, Debug)]
 pub(crate) enum DescriptorBase {
-    Instance(ClassType),
-    /// Descriptor accessed on a `Self` instance. The `ClassType` is the bounding class,
-    /// but the `obj` and `objtype` arguments to `__get__`/`__set__` should use `SelfType`.
-    SelfInstance(ClassType),
+    /// Descriptor on `class`, accessed on an instance whose type is `obj`: the class itself, or a
+    /// type variable that it bounds.
+    Instance {
+        obj: Type,
+        class: Class,
+    },
+    /// Descriptor on a metaclass, accessed through a class. The class is the `obj` argument to
+    /// `__get__`/`__set__`, and `metaclass` is its type.
+    MetaclassInstance {
+        cls: ClassBase,
+        metaclass: ClassType,
+    },
     ClassDef(ClassBase),
 }
 
@@ -848,13 +858,13 @@ impl ClassField {
             ty.subst_self_type_mut(&self_type);
             match ty {
                 Type::Function(_) | Type::Overload(_) => {
-                    ty.subst_mut_fn(&mut |q| mp.get(q).map(|ty| (*ty).clone()))
+                    ty.subst_mut_fn(&mut |q| mp.get(&q.id()).map(|ty| (*ty).clone()))
                 }
                 Type::Forall(f) if matches!(f.body, Forallable::Function(_)) => {
-                    ty.subst_mut_fn(&mut |q| mp.get(q).map(|ty| (*ty).clone()))
+                    ty.subst_mut_fn(&mut |q| mp.get(&q.id()).map(|ty| (*ty).clone()))
                 }
                 Type::ClassType(cls) if cls.partialmethod_signature().is_some() => {
-                    ty.subst_mut_fn(&mut |q| mp.get(q).map(|ty| (*ty).clone()))
+                    ty.subst_mut_fn(&mut |q| mp.get(&q.id()).map(|ty| (*ty).clone()))
                 }
                 _ => {
                     let mut qs: SmallSet<&Quantified> = SmallSet::new();
@@ -1104,21 +1114,26 @@ impl ClassField {
         }
     }
 
-    /// The declared type and qualifiers of this field, if it is annotated like a TypedDict field.
+    /// The type and qualifiers of this field, if it is annotated like a TypedDict field.
+    ///
+    /// The type comes from the field and not from its annotation, because only the former is
+    /// specialized when the field is inherited from a generic TypedDict.
     fn typed_dict_annotation(&self) -> Option<(&Type, &[Qualifier])> {
         match &self.0 {
             ClassFieldInner::ClassAttribute {
+                ty,
                 annotation:
                     Some(Annotation {
-                        ty: Some(ty),
+                        ty: Some(_),
                         qualifiers,
                     }),
                 ..
             }
             | ClassFieldInner::InstanceAttribute {
+                ty,
                 annotation:
                     Some(Annotation {
-                        ty: Some(ty),
+                        ty: Some(_),
                         qualifiers,
                     }),
                 ..
@@ -1363,6 +1378,18 @@ impl ClassField {
         }
     }
 
+    /// Whether the field is an attribute whose type is inferred from its value. An annotation with
+    /// only qualifiers, like a bare `ClassVar`, does not declare a type.
+    pub(crate) fn has_inferred_attribute_type(&self) -> bool {
+        matches!(
+            &self.0,
+            ClassFieldInner::Descriptor { annotation, .. }
+                | ClassFieldInner::ClassAttribute { annotation, .. }
+                | ClassFieldInner::InstanceAttribute { annotation, .. }
+                if annotation.as_ref().is_none_or(|ann| ann.ty.is_none())
+        )
+    }
+
     pub(crate) fn has_explicit_annotation(&self) -> bool {
         match &self.0 {
             ClassFieldInner::Property { .. } => false,
@@ -1569,7 +1596,7 @@ fn make_bound_method<Ans: LookupAnswer>(
         |meta: &FuncMetadata| !meta.flags.is_staticmethod && !meta.flags.is_classmethod;
     make_bound_method_helper(heap, instance.to_type(heap, solver), attr, &should_bind, solver).map(|mut method| {
         if let InstanceKind::TypeVar(q) = &instance.kind
-            && let Restriction::Constraints(constraints) = q.restriction(solver)
+            && let Restriction::Constraints(constraints) = &*q.restriction(solver)
         {
             let is_constraint = |ty: &Type| {
                 matches!(ty, Type::ClassType(cls) if cls.class_object() == instance.class && cls.targs() == instance.targs)
@@ -1739,6 +1766,21 @@ fn is_method(
     false
 }
 
+/// An inherited field and the specialization of the class that declares it.
+struct InheritedClassField<'a> {
+    field: &'a ClassField,
+    defining_class: &'a ClassType,
+}
+
+impl InheritedClassField<'_> {
+    fn specialized_type(&self) -> Type {
+        self.defining_class
+            .targs()
+            .substitution()
+            .substitute_into(self.field.ty())
+    }
+}
+
 /// Error information for class member override inconsistencies.
 struct OverrideError {
     kind: ErrorKind,
@@ -1785,15 +1827,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             Some(CalleeKind::Function(FunctionKind::Def(id))) => Some(id),
             _ => None,
         };
-        if function_id.is_some_and(|id| {
-            id.has_toplevel_qname(self, "pydantic.fields", "Field")
-                || id.has_toplevel_qname(self, "pydantic.fields", "PrivateAttr")
-                || id.has_toplevel_qname(
-                    self,
-                    "pydantic._internal._model_construction",
-                    "NoInitField",
-                )
-        }) {
+        if function_id.is_some_and(|id| self.is_pydantic_field_function(id)) {
             return;
         }
 
@@ -1818,10 +1852,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
 
         // Special case attrs, which doesn't support default_factory
-        let attrs_function = function_id.filter(|id| {
-            id.module_name() == ModuleName::attr() || id.module_name() == ModuleName::attrs()
-        });
-        if let Some(id) = attrs_function {
+        if let Some(id) = function_id.filter(|id| is_attrs_function(id)) {
             let has_positional_default =
                 id.has_toplevel_qname(self, "attr", "attrib") && !call.arguments.args.is_empty();
             if !has_factory || !has_default && !has_positional_default {
@@ -1862,6 +1893,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let metadata = self.get_metadata_for_class(class);
         if metadata.is_typed_dict() {
             return self.calculate_typed_dict_field(
+                class,
                 metadata,
                 name,
                 range,
@@ -2355,13 +2387,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             || ann.is_final()
                             || ann.has_qualifier(&Qualifier::ReadOnly)
                     });
-                    let value_ty =
-                        if annotation_fixes_type || matches!(value_ty, Type::DataFrame(_)) {
-                            // Column inference needs DataFrame literals kept.
-                            value_ty
-                        } else {
-                            value_ty.promote(self.stdlib)
-                        };
+                    let value_ty = if annotation_fixes_type {
+                        value_ty
+                    } else {
+                        value_ty.promote(self.stdlib)
+                    };
                     union_types.push(value_ty);
                     if overall_annotation.is_none() {
                         overall_annotation = annotation;
@@ -2470,7 +2500,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                                 "This expression is implicitly inferred to be `Any`. Please provide an explicit type annotation.".to_owned(),
                             );
                         }
-                        Type::Any(AnyStyle::Error | AnyStyle::MissingImport) => {
+                        Type::Any(style) if style.is_error() => {
                             let value_range = self.target_value_range(binding).unwrap_or(range);
                             self.error_unknown_from_error(
                                 errors,
@@ -2547,35 +2577,29 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         );
 
         // Determine the final type, promoting literals when appropriate.
-        // Skip literal promotion for DataFrame types: their columns must
-        // preserve literal types for column inference.
-        let (ty, unpromoted_ty) = if matches!(value_ty, Type::DataFrame(_)) {
-            (value_ty, None)
+        let mut has_promotable = value_ty.is_promotable();
+        if !has_promotable
+            && matches!(
+                initialization,
+                ClassFieldInitialization::Method | ClassFieldInitialization::ClassMethod
+            )
+        {
+            value_ty.universe(&mut |current_type_node| {
+                has_promotable |= current_type_node.is_promotable();
+            });
+        }
+        // Save any unpromoted literal types, we need them for enums
+        let (ty, unpromoted_ty) = if annotation
+            .as_ref()
+            .and_then(|ann| ann.ty.as_ref())
+            .is_none()
+            && matches!(read_only_reason, None | Some(ReadOnlyReason::NamedTuple))
+            && has_promotable
+        {
+            let pre = value_ty.clone();
+            (value_ty.promote(self.stdlib), Some(pre))
         } else {
-            let mut has_promotable = value_ty.is_promotable();
-            if !has_promotable
-                && matches!(
-                    initialization,
-                    ClassFieldInitialization::Method | ClassFieldInitialization::ClassMethod
-                )
-            {
-                value_ty.universe(&mut |current_type_node| {
-                    has_promotable |= current_type_node.is_promotable();
-                });
-            }
-            // Save any unpromoted literal types, we need them for enums
-            if annotation
-                .as_ref()
-                .and_then(|ann| ann.ty.as_ref())
-                .is_none()
-                && matches!(read_only_reason, None | Some(ReadOnlyReason::NamedTuple))
-                && has_promotable
-            {
-                let pre = value_ty.clone();
-                (value_ty.promote(self.stdlib), Some(pre))
-            } else {
-                (value_ty, None)
-            }
+            (value_ty, None)
         };
 
         // ClassVar[Final] is invalid except in dataclasses, where it's the recommended
@@ -3415,43 +3439,24 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             return Some(ReadOnlyReason::NamedTuple);
         }
         // ClassVars in dataclasses are class attributes rather than frozen instance fields.
-        let is_classvar = annotation.is_some_and(|ann| ann.has_qualifier(&Qualifier::ClassVar));
-        // A per-field `on_setattr` overrides the class-level attrs frozen-all default, so a field
-        // declared with e.g. `setters.NO_OP` (`Some(false)`) stays writable.
-        if let ClassFieldInitialization::ClassBody(Some(field_kws)) = initialization
-            && let Some(frozen) = field_kws.attrs_setattr_frozen
-            && !is_classvar
-        {
-            return frozen.then_some(ReadOnlyReason::AttrsFrozen);
-        }
         if let Some(dm) = metadata.dataclass_metadata()
-            && (dm.kws.frozen || dm.kws.attrs_setattr_frozen)
-            && !is_classvar
-            && dm.fields.contains_key(name)
+            && !annotation.is_some_and(|ann| ann.has_qualifier(&Qualifier::ClassVar))
         {
-            let reason = if let Some(pydantic) = metadata.pydantic_model_kind() {
-                if pydantic != PydanticModelKind::DataClass
-                    && name.starts_with('_')
-                    && !name.starts_with("__")
-                {
-                    // Names with a single leading underscore are not treated as fields by Pydantic
-                    // and therefore not frozen.
-                    None
-                } else {
-                    Some(ReadOnlyReason::PydanticFrozen)
-                }
-            } else if dm.kws.frozen {
-                Some(ReadOnlyReason::FrozenDataclass)
-            } else {
-                Some(ReadOnlyReason::AttrsFrozen)
+            let field_kws = match initialization {
+                ClassFieldInitialization::ClassBody(Some(kws)) => Some(&**kws),
+                _ => None,
             };
-            return reason;
-        }
-        if metadata.is_pydantic_model()
-            && let ClassFieldInitialization::ClassBody(Some(kws)) = initialization
-            && kws.frozen == Some(true)
-        {
-            return Some(ReadOnlyReason::PydanticFrozenField);
+            let reason = if let Some(pydantic) = metadata.pydantic_model_kind() {
+                pydantic_read_only_reason(&pydantic, dm, name, field_kws)
+            } else if let Some(frozen) = attrs_setattr_frozen(dm, name, field_kws) {
+                frozen.then_some(ReadOnlyReason::AttrsFrozen)
+            } else {
+                (dm.kws.frozen && dm.fields.contains_key(name))
+                    .then_some(ReadOnlyReason::FrozenDataclass)
+            };
+            if reason.is_some() {
+                return reason;
+            }
         }
 
         // Nested class definitions are read-only
@@ -3462,20 +3467,21 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         None
     }
 
-    /// Return (type of first inherited field, first inherited annotation). May not be from the same class!
-    /// For example, in:
-    ///   class A:
-    ///     x: int
-    ///   class B(A):
-    ///     x = 0
-    ///   class C(B):
-    ///     x = 1
-    /// `get_inherited_type_and_annotation(C, 'x')` will get the type from `B` and the annotation from `A`.
-    pub(crate) fn get_inherited_type_and_annotation(
+    pub(crate) fn get_inherited_annotation(
         &self,
         class: &Class,
         name: &Name,
-    ) -> (Option<Type>, Option<Annotation>) {
+    ) -> Option<Annotation> {
+        self.get_inherited_field_and_annotation(class, name).1
+    }
+
+    /// Find the first inherited field and the first inherited annotation in MRO order.
+    /// These can come from different classes: a nearer field need not have an annotation.
+    fn get_inherited_field_and_annotation(
+        &self,
+        class: &Class,
+        name: &Name,
+    ) -> (Option<InheritedClassField<'_>>, Option<Annotation>) {
         // Private (double-underscore) attributes are name-mangled at runtime and should not
         // inherit types or annotations from parent classes.
         if Ast::is_mangled_attr(name) {
@@ -3486,65 +3492,21 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .get_mro_for_class(class)
             .ancestors(self.stdlib)
             .find_map(|parent| {
-                let parent_field =
-                    self.get_field_from_current_class_only(parent.class_object(), name)?;
-                match parent_field {
-                    ClassField(ClassFieldInner::Property { ty, .. }, ..) => {
-                        if found_field.is_none() {
-                            found_field =
-                                Some(parent.targs().substitution().substitute_into(ty.clone()));
-                        }
-                        None
-                    }
-                    ClassField(ClassFieldInner::Descriptor { ty, annotation, .. }, ..) => {
-                        if found_field.is_none() {
-                            found_field =
-                                Some(parent.targs().substitution().substitute_into(ty.clone()));
-                        }
-                        annotation
-                            .clone()
-                            .map(|ann| ann.substitute_with(parent.targs().substitution()))
-                    }
-                    ClassField(ClassFieldInner::Method { ty, .. }, ..) => {
-                        if found_field.is_none() {
-                            found_field =
-                                Some(parent.targs().substitution().substitute_into(ty.clone()));
-                        }
-                        None
-                    }
-                    ClassField(ClassFieldInner::ProxyMethod { ty, .. }, ..) => {
-                        if found_field.is_none() {
-                            found_field =
-                                Some(parent.targs().substitution().substitute_into(ty.clone()));
-                        }
-                        None
-                    }
-                    ClassField(ClassFieldInner::NestedClass { ty, .. }, ..) => {
-                        if found_field.is_none() {
-                            found_field =
-                                Some(parent.targs().substitution().substitute_into(ty.clone()));
-                        }
-                        // Nested classes don't have annotations
-                        None
-                    }
-                    ClassField(ClassFieldInner::ClassAttribute { ty, annotation, .. }, ..) => {
-                        if found_field.is_none() {
-                            found_field =
-                                Some(parent.targs().substitution().substitute_into(ty.clone()));
-                        }
-                        annotation
-                            .clone()
-                            .map(|ann| ann.substitute_with(parent.targs().substitution()))
-                    }
-                    ClassField(ClassFieldInner::InstanceAttribute { ty, annotation, .. }, ..) => {
-                        if found_field.is_none() {
-                            found_field =
-                                Some(parent.targs().substitution().substitute_into(ty.clone()));
-                        }
-                        annotation
-                            .clone()
-                            .map(|ann| ann.substitute_with(parent.targs().substitution()))
-                    }
+                let field = self.get_field_from_current_class_only(parent.class_object(), name)?;
+                found_field.get_or_insert(InheritedClassField {
+                    field,
+                    defining_class: parent,
+                });
+                match &field.0 {
+                    ClassFieldInner::Descriptor { annotation, .. }
+                    | ClassFieldInner::ClassAttribute { annotation, .. }
+                    | ClassFieldInner::InstanceAttribute { annotation, .. } => annotation
+                        .clone()
+                        .map(|ann| ann.substitute_with(parent.targs().substitution())),
+                    ClassFieldInner::Property { .. }
+                    | ClassFieldInner::Method { .. }
+                    | ClassFieldInner::ProxyMethod { .. }
+                    | ClassFieldInner::NestedClass { .. } => None,
                 }
             });
         (found_field, annotation)
@@ -3579,66 +3541,25 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         };
         if !inferred_from_method
             && direct_annotation.is_none()
-            && self
-                .get_metadata_for_class(class)
-                .is_django_rest_framework_serializer()
             && let ExprOrBinding::Expr(e) = value
+            && let Some(ty) = self.django_rest_framework_declared_field_type(class, name, e, errors)
         {
-            let inferred_ty = self.attribute_expr_infer(e, None, name, &self.error_swallower());
-            let is_declared_field = match &inferred_ty {
-                Type::ClassType(field) => iter::once(field)
-                    .chain(
-                        self.get_mro_for_class(field.class_object())
-                            .ancestors_no_object(),
-                    )
-                    .any(|field| field.class_object().is(KnownClass::RestFrameworkField)),
-                _ => false,
-            };
-            if is_declared_field {
-                // SerializerMetaclass removes declared fields from the class namespace, so an
-                // inherited Field attribute with the same name is not being reassigned.
-                return (
-                    self.attribute_expr_infer(e, None, name, errors),
-                    None,
-                    IsInherited::No,
-                );
-            }
+            // SerializerMetaclass removes declared fields from the class namespace, so an
+            // inherited Field attribute with the same name is not being reassigned.
+            return (ty, None, IsInherited::No);
         }
         // Otherwise, analyze the value to determine the type
-        let (inherited_ty, inherited_annotation) =
-            self.get_inherited_type_and_annotation(class, name);
+        let (inherited_field, inherited_annotation) =
+            self.get_inherited_field_and_annotation(class, name);
         if !inferred_from_method
             && direct_annotation.is_none()
-            && self.get_metadata_for_class(class).is_django_model()
-            && inherited_annotation
-                .as_ref()
-                .and_then(|ann| ann.ty.as_ref())
-                .is_none_or(|ty| {
-                    matches!(ty, Type::ClassType(cls) if
-                        cls.is(KnownClass::DjangoManager)
-                        || cls.is(KnownClass::DjangoBaseManager))
-                })
             && let ExprOrBinding::Expr(e) = value
-            && let Some(mut manager) = self.get_django_manager_assignment_type(class, e, errors)
+            && let Some((manager, annotation)) =
+                self.django_manager_assignment(class, e, inherited_annotation.as_ref(), errors)
         {
-            // Standard manager interfaces allow model rebinding. Explicit custom interfaces
-            // retain their declared type and use ordinary assignment checking below.
-            self.expand_mut(&mut manager);
-            self.error_any_type(
-                AnyTypeSite::UnannotatedAttribute,
-                &manager,
-                e.range(),
-                errors,
-            );
-            let annotation = inherited_annotation.and_then(|mut ann| {
-                ann.ty = None;
-                ann.qualifiers
-                    .retain(|q| matches!(q, Qualifier::ClassVar | Qualifier::Final));
-                (!ann.qualifiers.is_empty()).then_some(ann)
-            });
             return (manager, annotation, IsInherited::Maybe);
         }
-        let mut is_inherited = if inherited_ty.is_none() {
+        let mut is_inherited = if inherited_field.is_none() {
             IsInherited::No
         } else {
             IsInherited::Maybe
@@ -3669,7 +3590,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         );
         let inferred_ty = match value {
             ExprOrBinding::Expr(e) => {
-                match inherited_ty {
+                match inherited_field {
                     // Only a class-body None value disables the iteration slot. Instance-only
                     // attributes keep ordinary optional-attribute inference.
                     _ if !inferred_from_method
@@ -3678,12 +3599,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     {
                         self.heap.mk_none()
                     }
-                    Some(inherited_ty) if inferred_from_method => {
-                        // Inherit the previous type of the attribute if the only declaration-like
-                        // thing the current class does is assign to the attribute in a method.
-                        // If the attribute is a method, bind it to `Self`, so that each subclass
-                        // binds it to its own instances.
-                        if inherited_ty
+                    Some(inherited) if inferred_from_method => {
+                        // Reassignment keeps the inherited type. Only methods bind; a function
+                        // stored on an instance is a plain value.
+                        let inherited_ty = inherited.specialized_type();
+                        if !matches!(inherited.field.0, ClassFieldInner::Method { .. }) {
+                            inherited_ty
+                        } else if inherited_ty
                             .toplevel_func_metadata()
                             .is_some_and(|m| m.flags.is_classmethod)
                         {
@@ -3695,6 +3617,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             )
                             .into_inner()
                         } else {
+                            // Keep the receiver as Self so further subclasses can rebind it.
                             make_bound_method(
                                 self,
                                 &Instance::of_self_type(
@@ -3705,14 +3628,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             .into_inner()
                         }
                     }
-                    Some(inherited_ty)
+                    Some(inherited)
                         if inherited_annotation.is_none() && direct_annotation.is_none() =>
                     {
                         // If there are no explicit annotations, use the inherited type as a contextual hint.
                         let errors2 = self.error_collector();
                         self.attribute_expr_infer(
                             e,
-                            Some(&Annotation::new_type(inherited_ty.clone())),
+                            Some(&Annotation::new_type(inherited.specialized_type())),
                             name,
                             &errors2,
                         );
@@ -3925,15 +3848,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let Some(member) = self.get_non_synthesized_dataclass_member_impl(cls, name) else {
             return DataclassMember::NotAField;
         };
-        if name.as_str().starts_with('_')
-            && matches!(
-                self.get_metadata_for_class(cls).pydantic_model_kind(),
-                Some(
-                    PydanticModelKind::BaseModel
-                        | PydanticModelKind::RootModel
-                        | PydanticModelKind::BaseSettings
-                )
-            )
+        if self
+            .get_metadata_for_class(cls)
+            .pydantic_model_kind()
+            .is_some_and(|pydantic| pydantic.excludes_field_name(name))
         {
             return DataclassMember::NotAField;
         }
@@ -3950,8 +3868,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             ) // Methods are not dataclass fields
             || (!field.has_explicit_annotation()
                 && self
-                    .get_inherited_type_and_annotation(cls, name)
-                    .1
+                    .get_inherited_annotation(cls, name)
                     .is_some_and(|annot| annot.has_qualifier(&Qualifier::ClassVar)))
         {
             DataclassMember::NotAField
@@ -4043,7 +3960,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         class.name(self),
                     ),
                 );
-                (qs_owner.push((*q).clone()), ts.push(q.as_gradual_type(self)))
+                (qs_owner.push((*q).clone()).id(), ts.push(q.as_gradual_type(self)))
             })
             .collect::<SmallMap<_, _>>();
         drop(qs);
@@ -4053,21 +3970,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Creates a Quantified for a class's "self" type.
-    fn get_self_quantified(
-        &self,
-        class: &Class,
-        instance_type: ClassType,
-        origin: QuantifiedOrigin,
-    ) -> Quantified {
+    fn get_self_quantified(&self, class: &Class, origin: QuantifiedOrigin) -> Quantified {
         let identity = QuantifiedIdentity::new(
             class.module_key(),
             AnchorIndex::first(QuantifiedAnchor::Class(class.index())),
             origin,
         );
-        Quantified::receiver(
-            identity,
+        Quantified::type_var(
             Name::new(format!("Self@{}", class.name(self))),
-            self.heap.mk_class_type(instance_type),
+            identity,
+            PreInferenceVariance::Undefined,
         )
     }
 
@@ -4123,7 +4035,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         Some(tparams) => {
                             let any = self.heap.mk_any_implicit();
                             p.clone()
-                                .subst(&tparams.iter().map(|q| (q, &any)).collect())
+                                .subst(&tparams.iter().map(|q| (q.id(), &any)).collect())
                         }
                         None => p.clone(),
                     };
@@ -4145,7 +4057,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         return true;
                     }
                     let applies = self.is_subset_eq(self_type, &p);
-                    self.exit_overload_self_filter(&key);
+                    self.exit_overload_self_filter(key);
                     applies
                 })
             })
@@ -4173,9 +4085,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // quantified to capture `cls`. Note that `__new__` is the only method that needs this
         // special case because it's not legal to use `Self` in other static methods.
         let self_quantified = if field_name == &dunder::NEW
-            && let InstanceKind::ClassType(cls) = &instance.kind
+            && let InstanceKind::ClassType(_) = &instance.kind
         {
-            Some(self.get_self_quantified(instance.class, (*cls).clone(), QuantifiedOrigin::SelfOf))
+            Some(self.get_self_quantified(instance.class, QuantifiedOrigin::SelfOf))
         } else {
             None
         };
@@ -4207,7 +4119,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 }
             }
             ClassFieldInner::Descriptor { descriptor, .. } => {
-                ClassAttribute::descriptor(descriptor, instance.to_descriptor_base())
+                ClassAttribute::descriptor(descriptor, instance.to_descriptor_base(self.heap, self))
             }
             ClassFieldInner::Method {
                 mut ty,
@@ -4235,8 +4147,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     ty = self.wrap_with_quantified(ty, quantified);
                 }
                 let ty = make_bound_method(self, instance, ty).unwrap_or_else(|ty| {
-                    make_bound_classmethod(self.heap, &instance.to_class_base(), ty, self)
-                        .into_inner()
+                    make_bound_classmethod(
+                        self.heap,
+                        &instance.to_class_base(self.heap, self),
+                        ty,
+                        self,
+                    )
+                    .into_inner()
                 });
                 if is_classvar {
                     ClassAttribute::read_only(ty, ReadOnlyReason::ClassVar)
@@ -4295,7 +4212,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 match (descriptor_union, ty) {
                     (true, Type::Union(union)) => ClassAttribute::DescriptorRead {
                         union,
-                        base: instance.to_descriptor_base(),
+                        base: instance.to_descriptor_base(self.heap, self),
                         read_only_reason,
                         is_instance_var: false,
                     },
@@ -4351,7 +4268,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let self_quantified = needs_self_quantified.then(|| {
             self.get_self_quantified(
                 cls.class_object(),
-                cls.class_type().clone(),
                 if field_name == &dunder::NEW {
                     QuantifiedOrigin::SelfOf
                 } else {
@@ -4664,10 +4580,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // Object construction (`__new__`, `__init__`, `__init_subclass__`) and `__class__`
         // should not participate in override checks unless the user explicitly opts in with `@override`.
         if !is_explicit_override
-            && (field_name == &dunder::NEW
-                || field_name == &dunder::INIT
-                || field_name == &dunder::INIT_SUBCLASS
-                || field_name == &dunder::CLASS)
+            && (dunder::CONSTRUCTORS.contains(field_name) || field_name == &dunder::CLASS)
         {
             return false;
         }
@@ -4697,14 +4610,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             return false;
         }
 
-        // These frameworks use a nested `Meta` class for configuration, and child classes
-        // define their own `Meta` without inheriting from the parent's `Meta`.
-        if (class_metadata.is_django_model()
-            || class_metadata.is_marshmallow_schema()
-            || class_metadata.is_factory_boy_factory()
-            || class_metadata.is_django_rest_framework_model_serializer())
-            && field_name.as_str() == "Meta"
-        {
+        if class_metadata.uses_nested_meta_config() && field_name.as_str() == "Meta" {
             return false;
         }
 
@@ -4882,11 +4788,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if matches!(class_field.1, IsInherited::No) && !is_explicit_override {
             return;
         }
-        if !self.should_check_field_for_override_consistency(
-            field_name,
-            metadata,
-            is_explicit_override,
-        ) {
+        // Constructors can change the parent's signature, so without `@override` the only
+        // check is that no parent declares them `@final`.
+        let check_final_only = !is_explicit_override && dunder::CONSTRUCTORS.contains(field_name);
+        if !check_final_only
+            && !self.should_check_field_for_override_consistency(
+                field_name,
+                metadata,
+                is_explicit_override,
+            )
+        {
             return;
         }
 
@@ -4987,6 +4898,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 );
                 continue;
             }
+            if check_final_only {
+                continue;
+            }
             if want_class_field.has_explicit_annotation() && class_field.has_explicit_annotation() {
                 let want_is_class_var = want_class_field.is_class_var();
                 let got_is_class_var = class_field.is_class_var();
@@ -5018,28 +4932,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     continue;
                 }
             }
-            if metadata.is_django_model()
-                && self.is_django_manager_type(&class_field.ty())
-                && self.is_django_manager_type(&want_class_field.ty())
-            {
-                // Qualifier-only annotations do not declare a manager interface.
-                let parent_is_inferred = matches!(
-                    &want_class_field.0,
-                    ClassFieldInner::Descriptor { annotation, .. }
-                        | ClassFieldInner::ClassAttribute { annotation, .. }
-                        | ClassFieldInner::InstanceAttribute { annotation, .. }
-                        if annotation.as_ref().is_none_or(|ann| ann.ty.is_none())
-                );
-                let parent_is_standard = matches!(want_class_field.ty(), Type::ClassType(cls) if
-                    cls.is(KnownClass::DjangoManager)
-                    || cls.is(KnownClass::DjangoBaseManager));
-                // Inferred interfaces allow replacements; declared standard interfaces only
-                // permit implicit rebinding. Other declared interfaces keep ordinary checks.
-                if parent_is_inferred
-                    || (parent_is_standard && !cls_fields.is_field_annotated(field_name))
-                {
-                    continue;
-                }
+            if self.is_allowed_django_manager_override(
+                metadata,
+                cls_fields,
+                field_name,
+                class_field,
+                &want_class_field,
+            ) {
+                continue;
             }
             let want_is_static = want_class_field.is_staticmethod();
             let want_is_class = want_class_field.is_classmethod();
@@ -5162,7 +5062,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     self.as_class_attribute(
                         field_name,
                         want_class_field.as_ref(),
-                        &parent_instance.to_class_base(),
+                        &parent_instance.to_class_base(self.heap, self),
                     )
                 } else {
                     self.as_instance_attribute(
@@ -5434,7 +5334,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 let want_class_attribute = relax_parent_attribute(self.as_class_attribute(
                     field_name,
                     &specialized_parent_field,
-                    &parent_instance.to_class_base(),
+                    &parent_instance.to_class_base(self.heap, self),
                 ));
                 let got_class_attribute = got_class_attribute.get_or_insert_with(|| {
                     self.as_class_attribute(
@@ -5491,6 +5391,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         .emit();
                 }
             }
+        }
+        if check_final_only {
+            return;
         }
         if is_explicit_override && !parent_attr_found && !parent_has_any {
             self.error(
@@ -5872,35 +5775,39 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     /// Whether a class-body `__iter__` slot explicitly disables iteration.
     pub(crate) fn is_iteration_disabled(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Type(inner)
+                if let Type::Quantified(q) = &**inner
+                    && q.is_type_var() =>
+            {
+                q.upper_bound(self, self.heap)
+                    .as_unions()
+                    .iter()
+                    .any(|bound| self.is_iteration_disabled(&self.heap.mk_type_of(bound.clone())))
+            }
+            Type::Quantified(q) if q.is_type_var() => q
+                .upper_bound(self, self.heap)
+                .as_unions()
+                .iter()
+                .any(|bound| self.is_iteration_disabled(bound)),
+            _ => self.class_body_iter(ty).is_some_and(|ty| ty.is_none()),
+        }
+    }
+
+    /// The type of the `__iter__` that a class body sets for `ty`. Like the runtime, this looks up
+    /// an instance's `__iter__` on its class and a class object's on its metaclass, and ignores
+    /// instance attributes and bare annotations.
+    pub(crate) fn class_body_iter(&self, ty: &Type) -> Option<Type> {
         let cls = match ty {
             Type::ClassType(cls) | Type::SelfType(cls) => cls,
             Type::ClassDef(cls) => self.get_metadata_for_class(cls).metaclass(self.stdlib),
             Type::SpecializedClassDef(cls) => self
                 .get_metadata_for_class(cls.class_object())
                 .metaclass(self.stdlib),
-            Type::Type(inner) => match &**inner {
-                Type::ClassType(cls) | Type::SelfType(cls) => self
-                    .get_metadata_for_class(cls.class_object())
-                    .metaclass(self.stdlib),
-                Type::Quantified(q) if q.is_type_var() => {
-                    return q
-                        .upper_bound(self, self.heap)
-                        .as_unions()
-                        .iter()
-                        .any(|bound| {
-                            self.is_iteration_disabled(&self.heap.mk_type_of(bound.clone()))
-                        });
-                }
-                _ => return false,
-            },
-            Type::Quantified(q) if q.is_type_var() => {
-                return q
-                    .upper_bound(self, self.heap)
-                    .as_unions()
-                    .iter()
-                    .any(|bound| self.is_iteration_disabled(bound));
-            }
-            _ => return false,
+            Type::Type(inner) if let Type::ClassType(cls) | Type::SelfType(cls) = &**inner => self
+                .get_metadata_for_class(cls.class_object())
+                .metaclass(self.stdlib),
+            _ => return None,
         };
         self.get_field_from_mro(cls.class_object(), &dunder::ITER, &|cls, name| {
             self.get_field_from_current_class_only(cls, name)
@@ -5916,7 +5823,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 .value
                 .as_raw_special_method_type(self.heap, &Instance::of_class(cls), self)
         })
-        .is_some_and(|ty| ty.is_none())
     }
 
     pub(crate) fn get_instance_attribute(
@@ -6154,16 +6060,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         upper_bound: &ClassType,
         name: &Name,
     ) -> Option<FoundClassAttribute> {
-        self.get_class_member_with_defining_class(upper_bound.class_object(), name)
-            .map(|member| {
-                FoundClassAttribute::declared(
-                    self.as_instance_attribute(
-                        name,
-                        member.value.as_ref(),
-                        &Instance::of_type_var(quantified, upper_bound),
-                    ),
-                    member.defining_class,
-                )
+        let metadata = self.get_metadata_for_class(upper_bound.class_object());
+        self.special_case_enum_attr_lookup(upper_bound, None, metadata, name)
+            .or_else(|| {
+                let instance = Instance::of_type_var(quantified, upper_bound);
+                self.get_member_as_instance_attribute(upper_bound, name, &instance)
             })
     }
 
@@ -6619,22 +6520,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 None
             }
             ClassAttribute::ReadOnly(attr_ty, reason) => {
-                // In pydantic, if a non-frozen model inherits from a frozen model,
-                // attributes of the frozen model are no longer readonly.
-                let should_raise_error = if matches!(reason, ReadOnlyReason::PydanticFrozenField) {
-                    true
-                } else if let Some(instance_class) = instance_class {
-                    let class = instance_class.class_object();
-                    let metadata = self.get_metadata_for_class(class);
-                    !(metadata.is_pydantic_model()
-                        && metadata
-                            .dataclass_metadata()
-                            .is_some_and(|dm| !dm.kws.frozen))
-                } else {
-                    true
-                };
-
-                if !should_raise_error
+                if self.pydantic_unfreezes_inherited_field(&reason, instance_class)
                     || (allow_assign_to_final
                         && matches!(
                             reason,
@@ -6756,7 +6642,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 Some(AttrSetter::PropertySetter(setter))
             }
             ClassAttribute::Descriptor(x, base) => match base {
-                DescriptorBase::Instance(_) | DescriptorBase::SelfInstance(_)
+                DescriptorBase::Instance { .. } | DescriptorBase::MetaclassInstance { .. }
                     if let Some(attribute) = self.descriptor_as_attribute(&x) =>
                 {
                     self.resolve_class_attr_setter(
@@ -6770,7 +6656,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         context,
                     )
                 }
-                DescriptorBase::Instance(_) | DescriptorBase::SelfInstance(_)
+                DescriptorBase::Instance { .. } | DescriptorBase::MetaclassInstance { .. }
                     if let Some(setter) =
                         self.resolve_descriptor_setter(attr_name, &x, range, errors) =>
                 {
@@ -6780,18 +6666,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     // this and use an intersection type between the setter and the descriptor
                     // class.
                     Some(AttrSetter::DescriptorSetter(setter, base))
-                }
-                DescriptorBase::Instance(class_type) | DescriptorBase::SelfInstance(class_type) => {
-                    let e =
-                        NoAccessReason::SettingReadOnlyDescriptor(class_type.class_object().dupe());
-                    self.error_with_context(
-                        errors,
-                        range,
-                        ErrorKind::ReadOnly,
-                        e.to_error_msg(self, attr_name),
-                        context,
-                    );
-                    None
                 }
                 DescriptorBase::ClassDef(_) if x.is_final => {
                     errors
@@ -6806,14 +6680,31 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         .emit();
                     None
                 }
-                DescriptorBase::ClassDef(_) => {
-                    // Class-level assignment bypasses the descriptor protocol.
-                    // __set__ only intercepts instance assignments, so we check
-                    // that the value is assignable to the descriptor type.
-                    Some(AttrSetter::Declared {
-                        ty: self.heap.mk_class_type(x.cls.clone()),
-                        narrow: AttrNarrowing::Never,
-                    })
+                base => {
+                    let class = match base {
+                        DescriptorBase::Instance { class, .. } => class,
+                        DescriptorBase::MetaclassInstance { metaclass, .. } => {
+                            metaclass.into_class_object()
+                        }
+                        // Class-level assignment bypasses the descriptor protocol.
+                        // __set__ only intercepts instance assignments, so we check
+                        // that the value is assignable to the descriptor type.
+                        DescriptorBase::ClassDef(_) => {
+                            return Some(AttrSetter::Declared {
+                                ty: self.heap.mk_class_type(x.cls.clone()),
+                                narrow: AttrNarrowing::Never,
+                            });
+                        }
+                    };
+                    let e = NoAccessReason::SettingReadOnlyDescriptor(class);
+                    self.error_with_context(
+                        errors,
+                        range,
+                        ErrorKind::ReadOnly,
+                        e.to_error_msg(self, attr_name),
+                        context,
+                    );
+                    None
                 }
             },
             attr @ ClassAttribute::DescriptorRead { .. } => self.resolve_class_attr_setter(

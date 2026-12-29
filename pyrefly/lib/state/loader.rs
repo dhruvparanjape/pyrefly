@@ -12,7 +12,7 @@ use std::sync::Once;
 
 use anyhow::anyhow;
 use dupe::Dupe;
-use pyrefly_build::handle::SitePackagePath;
+use pyrefly_build::handle::ImporterEnvironment;
 use pyrefly_build::module_resolver::DirEntryCache;
 use pyrefly_config::config::ConfigFile;
 use pyrefly_config::config::ConfigSource;
@@ -20,6 +20,7 @@ use pyrefly_config::config::ImportLookupPathPart;
 use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_config::finder::ConfigError;
 use pyrefly_config::finder::ConfigFinder;
+use pyrefly_python::module_key::ModuleKey;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_path::ModulePath;
 use pyrefly_python::module_path::ModuleStyle;
@@ -271,20 +272,21 @@ pub(crate) struct LoaderFindCache {
 }
 
 impl LoaderFindCache {
-    /// A loader that resolves imports with `config`, but in the Python environment with
-    /// site-package path `site_package_path` rather than `config`'s own, if one is given.
+    /// A loader that resolves imports with `config`, but in `environment` rather than `config`'s
+    /// own, if one is given.
     pub(crate) fn new_in_environment(
         config: &ArcId<ConfigFile>,
-        site_package_path: Option<SitePackagePath>,
+        environment: Option<ImporterEnvironment>,
         dir_cache: Arc<DirEntryCache>,
     ) -> Self {
-        let Some(site_package_path) = site_package_path else {
+        let Some(environment) = environment else {
             return Self::new(config.dupe(), dir_cache);
         };
         // Clear the paths queried from the interpreter as well, so that `site_package_path()`
-        // is exactly `site_package_path`.
+        // is exactly the environment's.
         let mut config = ConfigFile::clone(config);
-        config.python_environment.site_package_path = Some(site_package_path.paths().to_vec());
+        config.python_environment.site_package_path =
+            Some(environment.site_package_path().to_vec());
         config
             .python_environment
             .interpreter_site_package_path
@@ -506,6 +508,36 @@ impl LoaderFindCache {
         }
 
         result
+    }
+
+    /// The key of the module that `module` resolves to at `path` when imported from the module with
+    /// key `importer`. The module beneath a partial shape-stub file keeps the name of the module
+    /// that it is beneath, and its key records the partial file, which is what that name resolves
+    /// to from `importer`. In turn, the module beneath refers to the partial file recorded in its key
+    /// by the name they share.
+    pub(crate) fn import_key(
+        &self,
+        module: ModuleName,
+        path: &ModulePath,
+        importer: ModuleKey,
+        timing: Option<&TransactionTimingCounters>,
+    ) -> ModuleKey {
+        if module == importer.name()
+            && let Some(overlay) = importer.overlay()
+        {
+            return ModuleKey::new(module, overlay);
+        }
+        let Some(name) = module.strip_upstream() else {
+            return ModuleKey::new(module, path);
+        };
+        match self
+            .find_import(name, Some(importer.path()), timing)
+            .finding()
+        {
+            Some(overlay) if overlay != *path => ModuleKey::upstream(name, path, &overlay),
+            // Without shape stubs, or if `name` has none, the module beneath is the module itself.
+            _ => ModuleKey::new(name, path),
+        }
     }
 
     pub(crate) fn find_import_for_tensor_shapes(

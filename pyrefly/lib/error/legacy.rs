@@ -5,12 +5,14 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::collections::BTreeMap;
 use std::io;
 use std::io::Write;
 use std::path::Path;
 
 use pyrefly_config::config::BaselineFormat;
 use pyrefly_config::config::BaselineMatchingMode;
+use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_config::error_kind::Severity;
 use pyrefly_util::absolutize::Absolutize;
 use pyrefly_util::thread_pool::in_thread_pool;
@@ -52,10 +54,10 @@ fn default_legacy_severity() -> Severity {
 /// Used to serialize errors in a Pyre1-compatible format.
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub struct LegacyError {
-    line: usize,
+    pub(crate) line: usize,
     pub(crate) column: usize,
-    stop_line: usize,
-    stop_column: usize,
+    pub(crate) stop_line: usize,
+    pub(crate) stop_column: usize,
     pub(crate) path: String,
     /// This field is no longer used in Pyrefly. It is kept here for Pyre1 backward compatibility.
     code: i32,
@@ -75,7 +77,7 @@ pub struct LegacyError {
     suppressed: bool,
     /// Optional notebook cell number for errors in notebook files
     #[serde(skip_serializing_if = "Option::is_none")]
-    cell: Option<usize>,
+    pub(crate) cell: Option<usize>,
 }
 
 impl LegacyError {
@@ -138,6 +140,41 @@ impl LegacyError {
 
     pub(crate) fn is_baselined(&self) -> bool {
         self.baselined == Some(true)
+    }
+}
+
+/// How many errors of one kind ignore comments or a baseline suppress in one file.
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct SuppressedCount {
+    path: String,
+    name: ErrorKind,
+    count: usize,
+}
+
+impl SuppressedCount {
+    /// Count the error-severity diagnostics in `suppressed` by file and error kind, in order.
+    pub(crate) fn from_suppressed<'a, E: ReportedError + 'a>(
+        relative_to: &Path,
+        suppressed: impl IntoIterator<Item = &'a E>,
+    ) -> Vec<Self> {
+        let mut counts = BTreeMap::new();
+        for reported in suppressed {
+            if reported.severity() == Severity::Error {
+                let error = reported.error();
+                let (_, count) = counts
+                    .entry((error.path(), error.error_kind().to_name()))
+                    .or_insert((error, 0));
+                *count += 1;
+            }
+        }
+        counts
+            .into_values()
+            .map(|(error, count)| Self {
+                path: relative_path(relative_to, error),
+                name: error.error_kind(),
+                count,
+            })
+            .collect()
     }
 }
 
@@ -300,6 +337,12 @@ pub(crate) struct BaselineErrors {
     /// before it was tracked, where nothing is held back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) min_severity: Option<Severity>,
+    /// The matching mode the baseline was written for. The rows were written, sorted, and
+    /// deduplicated for it, so a check that configures another mode rejects the baseline.
+    /// Absent in baselines written by Pyrefly versions that do not record it, including
+    /// one rewritten by an older version's prune; those use the configured mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) matching_mode: Option<BaselineMatchingMode>,
     pub(crate) errors: Vec<BaselineError>,
 }
 
@@ -311,6 +354,7 @@ impl BaselineErrors {
     ) -> Self {
         Self {
             min_severity: Some(min_severity),
+            matching_mode: None,
             errors: errors
                 .iter()
                 .map(|e| BaselineError::from_error(relative_to, e))
@@ -318,12 +362,13 @@ impl BaselineErrors {
         }
     }
 
-    /// Remove fields that are not needed by a minimal baseline.
+    /// Record `matching_mode`, and remove the fields that `format` does not need.
     pub(crate) fn with_format(
         mut self,
         matching_mode: BaselineMatchingMode,
         format: BaselineFormat,
     ) -> Self {
+        self.matching_mode = Some(matching_mode);
         // Only `column-ordered` consults the threshold, so it is not part of the minimum
         // the other modes need in order to match.
         if !matching_mode.is_ordered() {
@@ -485,6 +530,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(full).unwrap(),
             serde_json::json!({
+                "matching_mode": "column",
                 "errors": [{
                     "column": 1,
                     "path": "foo.py",
@@ -504,6 +550,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(minimal_column).unwrap(),
             serde_json::json!({
+                "matching_mode": "column",
                 "errors": [{
                     "column": 1,
                     "path": "foo.py",
@@ -524,6 +571,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(minimal_description).unwrap(),
             serde_json::json!({
+                "matching_mode": "concise-description",
                 "errors": [{
                     "path": "foo.py",
                     "name": "bad-assignment",
@@ -544,6 +592,7 @@ mod tests {
             serde_json::to_value(minimal_ordered).unwrap(),
             serde_json::json!({
                 "min_severity": "warn",
+                "matching_mode": "column-ordered",
                 "errors": [{
                     "column": 1,
                     "path": "foo.py",

@@ -129,17 +129,17 @@ visible and can be cleared file by file.
 
 If your codebase is large enough that suppression comments would mean churn
 across thousands of lines, use a
-[baseline](../../error-suppressions.mdx#baseline-files-experimental) instead:
+[baseline](../../error-suppressions.mdx#baseline-files) instead:
 
 ```sh
-pyrefly check --baseline="pyrefly-baseline.json" --update-baseline
-pyrefly check --baseline="pyrefly-baseline.json"
+pyrefly check --baseline="pyrefly_baseline.json" --update-baseline
+pyrefly check --baseline="pyrefly_baseline.json"
 ```
 
 Or commit it in the configuration:
 
 ```toml
-baseline = "pyrefly-baseline.json"
+baseline = "pyrefly_baseline.json"
 ```
 
 A baseline records the current errors in a file rather than in your source. It

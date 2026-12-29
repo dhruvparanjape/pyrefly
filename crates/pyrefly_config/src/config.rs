@@ -50,6 +50,7 @@ use pyrefly_util::globs::Glob;
 use pyrefly_util::globs::Globs;
 use pyrefly_util::globs::HiddenDirFilter;
 use pyrefly_util::interned_path::InternedPath;
+use pyrefly_util::lined_buffer::LinedBuffer;
 use pyrefly_util::lock::RwLock;
 use pyrefly_util::prelude::VecExt;
 use pyrefly_util::telemetry::SubTaskTelemetry;
@@ -656,7 +657,10 @@ impl Display for ImportLookupPathPart<'_> {
                 write!(f, "Site packages path from user: {paths:?}")
             }
             Self::InterpreterSitePackagePath(paths) => {
-                write!(f, "Site packages path queried from interpreter: {paths:?}")
+                write!(
+                    f,
+                    "Site packages path from the Python environment: {paths:?}"
+                )
             }
             Self::BuildSystem(target) => {
                 write!(f, "Build system source database")?;
@@ -684,7 +688,17 @@ impl ImportLookupPathPart<'_> {
 }
 
 /// Fields used to match diagnostics against baseline entries.
-#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    Deserialize,
+    Serialize,
+    PartialEq,
+    Eq,
+    ValueEnum
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum BaselineMatchingMode {
     /// Match by path, error kind, and starting column.
@@ -774,6 +788,10 @@ pub struct ConfigFile {
     /// Should we skip warning that `PYTHONPATH` is set when we query an interpreter?
     #[serde(default, skip_serializing_if = "crate::util::skip_default_false")]
     pub disable_pythonpath_warning: bool,
+
+    /// Do not warn when a project implicitly selects Python from PATH.
+    #[serde(default, skip_serializing_if = "crate::util::skip_default_false")]
+    pub disable_path_interpreter_warning: bool,
 
     #[serde(skip)]
     pub search_path_from_args: Vec<PathBuf>,
@@ -999,6 +1017,7 @@ impl Default for ConfigFile {
                 python_interpreter_find_command: None,
                 conda_environment: None,
                 skip_interpreter_query: false,
+                run_python_for_environment: false,
             },
             search_path_from_args: Vec::new(),
             reveal_type_qualified_names: false,
@@ -1008,6 +1027,7 @@ impl Default for ConfigFile {
             enable_fallback_search_path: false,
             disable_project_excludes_heuristics: false,
             disable_pythonpath_warning: false,
+            disable_path_interpreter_warning: false,
             import_root: None,
             fallback_search_path: Default::default(),
             python_environment: Default::default(),
@@ -1398,7 +1418,7 @@ impl ConfigFile {
     /// Site-package paths that should be excluded from the project check: every
     /// configured and interpreter-provided site-package path, except the PEP 610
     /// editable roots, which stay eligible so their sources are still checked.
-    fn site_package_path_excluding_editable(&self) -> impl Iterator<Item = &PathBuf> + Clone {
+    pub fn site_package_path_excluding_editable(&self) -> impl Iterator<Item = &PathBuf> + Clone {
         // we can use unwrap here, because the value in the root config must
         // be set in `ConfigFile::configure()`.
         self.python_environment
@@ -1514,6 +1534,37 @@ impl ConfigFile {
         self.resolved(path).errors.dupe()
     }
 
+    /// Whether `kind` can be enabled for some file this config applies to. Settings resolve
+    /// per file from the root config, sub-configs, build-system target configs and the presets
+    /// they choose, so `kind` can be enabled only by its default severity or by one of their
+    /// error maps. Answering per config avoids resolving every file's settings.
+    pub fn can_report(&self, kind: ErrorKind) -> bool {
+        let target_configs = self
+            .source_db
+            .as_ref()
+            .and_then(|source_db| source_db.as_live_source_database())
+            .map_or_else(Vec::new, |source_db| source_db.get_config_names())
+            .iter()
+            .filter_map(|name| self.target_config(name))
+            .collect::<Vec<_>>();
+        kind.default_severity().is_enabled()
+            || once(&self.root)
+                .chain(
+                    self.sub_configs
+                        .iter()
+                        .map(|sub_config| &sub_config.settings),
+                )
+                .chain(target_configs.iter().map(|config| &**config))
+                .any(|layer| {
+                    let preset_errors = layer.preset.and_then(|preset| preset.apply().errors);
+                    layer
+                        .errors
+                        .iter()
+                        .chain(&preset_errors)
+                        .any(|errors| errors.can_enable(kind))
+                })
+    }
+
     pub fn replace_imports_with_any(&self, path: Option<&ModulePath>, module: ModuleName) -> bool {
         self.module_matches_config(path, module, ConfigBase::get_replace_imports_with_any)
     }
@@ -1582,13 +1633,6 @@ impl ConfigFile {
         self.resolved(path)
             .settings
             .infer_with_first_use
-            .expect(RESOLVED_SETTING)
-    }
-
-    pub fn strict_callable_subtyping(&self, path: &ModulePath) -> bool {
-        self.resolved(path)
-            .settings
-            .strict_callable_subtyping
             .expect(RESOLVED_SETTING)
     }
 
@@ -2109,12 +2153,30 @@ impl ConfigFile {
             ));
         }
 
+        if self.interpreters.skip_interpreter_query && self.interpreters.run_python_for_environment
+        {
+            configure_errors.push(anyhow::anyhow!(
+                "`skip-interpreter-query` and `run-python-for-environment` cannot both be set."
+            ));
+        }
         if self.interpreters.skip_interpreter_query {
             self.python_environment.set_empty_to_default();
         } else {
             match self.interpreters.find_interpreter(project_root.as_deref()) {
-                Ok(interpreter) => {
-                    let (env, error) = PythonEnvironment::get_interpreter_env(&interpreter);
+                Ok(selection) => {
+                    let interpreter = selection.path;
+                    if selection.from_path_fallback
+                        && self.source.root_from_file().is_some()
+                        && !self.disable_path_interpreter_warning
+                    {
+                        configure_errors.push(anyhow!(
+                            "Pyrefly selected `{}` from PATH. Other shells may select a different Python interpreter. If this is intentional, set `disable-path-interpreter-warning = true` or pass `--disable-path-interpreter-warning` to silence this warning.",
+                            interpreter.display()
+                        ));
+                    }
+                    let discovery_mode = self.interpreters.environment_discovery();
+                    let (env, error) =
+                        PythonEnvironment::get_interpreter_env(&interpreter, discovery_mode);
                     self.python_environment.override_empty(env);
                     if let Some(error) = error {
                         configure_errors.push(error);
@@ -2126,10 +2188,7 @@ impl ConfigFile {
                     if self.required_version.is_none()
                         && let Some(installed_version) =
                             &self.python_environment.interpreter_pyrefly_version
-                        && !matches!(
-                            &interpreter,
-                            ConfigOrigin::Auto(path) if Some(path.as_path()) == Interpreters::get_default_interpreter()
-                        )
+                        && !selection.from_path_fallback
                         && installed_version.parse::<Version>().ok()
                             != Some(
                                 VERSION
@@ -2261,8 +2320,7 @@ impl ConfigFile {
         configure_errors.extend(validate(&self.search_path_from_file, "search-path"));
 
         if let ConfigSource::File(path) = &self.source {
-            configure_errors
-                .into_map(|e| ConfigError::warn(e.context(format!("{}", path.display()))))
+            configure_errors.into_map(|e| ConfigError::warn(e).with_location(path.clone(), None))
         } else {
             configure_errors.into_map(ConfigError::warn)
         }
@@ -2279,7 +2337,7 @@ impl ConfigFile {
             "Python version {python_version} is older than the oldest version described by the bundled typeshed stubs ({TYPESHED_OLDEST_SUPPORTED_PYTHON}). The bundled stubs no longer include the version-specific branches and guards for older versions, so the standard library may be modeled inaccurately for this target. If the project must keep targeting {python_version}, provide compatible custom stubs with `typeshed-path`; otherwise raise `python-version` to {TYPESHED_OLDEST_SUPPORTED_PYTHON} or newer."
         ));
         Some(match &self.source {
-            ConfigSource::File(path) => warning.context(format!("{}", path.display())),
+            ConfigSource::File(path) => warning.with_location(path.clone(), None),
             _ => warning,
         })
     }
@@ -2331,14 +2389,25 @@ impl ConfigFile {
         fn read_path(
             config_path: &Path,
             extended_config_paths: &mut Vec<PathBuf>,
-        ) -> anyhow::Result<(Option<ConfigFile>, ConfigSource)> {
-            let config_str = fs_anyhow::read_to_string(config_path)?;
+        ) -> Result<(Option<ConfigFile>, ConfigSource), ConfigError> {
+            let config_str = fs_anyhow::read_to_string(config_path).map_err(ConfigError::error)?;
             let path = config_path.to_path_buf();
             if config_path.file_name() == Some(OsStr::new(ConfigFile::PYPROJECT_FILE_NAME)) {
-                let (config, has_python_tools) = ConfigFile::parse_pyproject_toml(&config_str)?;
+                let (config, has_python_tools) = ConfigFile::parse_pyproject_toml(&config_str)
+                    .map_err(|e| {
+                        toml_parse_config_error::<PyProject>(
+                            &config_str,
+                            e,
+                            config_path,
+                            &["tool", "pyrefly"],
+                        )
+                    })?;
                 match config {
                     Some(config) => Ok((
-                        Some(with_extends(config_path, config, extended_config_paths)?),
+                        Some(
+                            with_extends(config_path, config, extended_config_paths)
+                                .map_err(ConfigError::error)?,
+                        ),
                         ConfigSource::File(path),
                     )),
                     None if has_python_tools => Ok((None, ConfigSource::PythonToolMarker(path))),
@@ -2351,12 +2420,14 @@ impl ConfigFile {
                 // We'll create a file with default options but treat config_root as the project root.
                 Ok((None, ConfigSource::Marker(path)))
             } else {
+                let config = ConfigFile::parse_config(&config_str).map_err(|e| {
+                    toml_parse_config_error::<ConfigFile>(&config_str, e, config_path, &[])
+                })?;
                 Ok((
-                    Some(with_extends(
-                        config_path,
-                        ConfigFile::parse_config(&config_str)?,
-                        extended_config_paths,
-                    )?),
+                    Some(
+                        with_extends(config_path, config, extended_config_paths)
+                            .map_err(ConfigError::error)?,
+                    ),
                     ConfigSource::File(path),
                 ))
             }
@@ -2368,7 +2439,7 @@ impl ConfigFile {
                 match read_path(config_path, &mut extended_config_paths) {
                     Ok(result) => result,
                     Err(e) => {
-                        errors.push(ConfigError::error(e));
+                        errors.push(e);
                         (None, ConfigSource::FailedParse(config_path.to_path_buf()))
                     }
                 };
@@ -2476,7 +2547,7 @@ impl ConfigFile {
         }
         let config_path = config_path.absolutize();
         let (config, errors) = f(&config_path);
-        let errors = errors.into_map(|err| err.context(format!("{}", config_path.display())));
+        let errors = errors.into_map(|err| err.with_default_path(&config_path));
         (config, errors)
     }
 
@@ -2728,10 +2799,33 @@ pub fn toml_error_span<T: DeserializeOwned>(
     config_str: &str,
     err: &anyhow::Error,
 ) -> Option<std::ops::Range<usize>> {
-    probe_toml_error_span::<T>(config_str).or_else(|| {
+    toml_error_span_in_table::<T>(config_str, err, &[])
+}
+
+/// Like `toml_error_span`, but only probes leaves under `table_path`
+/// (e.g. `tool.pyrefly` in `pyproject.toml`).
+fn toml_error_span_in_table<T: DeserializeOwned>(
+    config_str: &str,
+    err: &anyhow::Error,
+    table_path: &[&str],
+) -> Option<std::ops::Range<usize>> {
+    probe_toml_error_span::<T>(config_str, table_path).or_else(|| {
         err.downcast_ref::<toml_edit::de::Error>()
             .and_then(toml_edit::de::Error::span)
     })
+}
+
+/// Build an error located at the TOML syntax error or invalid value that `err` reports.
+fn toml_parse_config_error<T: DeserializeOwned>(
+    config_str: &str,
+    err: anyhow::Error,
+    config_path: &Path,
+    table_path: &[&str],
+) -> ConfigError {
+    let range = toml_error_span_in_table::<T>(config_str, &err, table_path).map(|span| {
+        LinedBuffer::new(Arc::new(config_str.to_owned())).to_lsp_range_from_bytes(span)
+    });
+    ConfigError::error(err).with_location(config_path.to_path_buf(), range)
 }
 
 /// A path to a leaf value within a TOML document: table keys interleaved with
@@ -2742,12 +2836,21 @@ enum TomlPathSeg {
     Index(usize),
 }
 
-fn probe_toml_error_span<T: DeserializeOwned>(config_str: &str) -> Option<std::ops::Range<usize>> {
+fn probe_toml_error_span<T: DeserializeOwned>(
+    config_str: &str,
+    table_path: &[&str],
+) -> Option<std::ops::Range<usize>> {
     // The immutable document carries the source spans; a mutable clone is what
     // we edit while probing (editing discards spans, so paths bridge the two).
     let document = toml_edit::Document::parse(config_str.to_owned()).ok()?;
+    let mut table: &dyn toml_edit::TableLike = document.as_table();
+    let mut prefix = Vec::with_capacity(table_path.len());
+    for &key in table_path {
+        table = table.get(key)?.as_table_like()?;
+        prefix.push(TomlPathSeg::Key(key.to_owned()));
+    }
     let mut leaves = Vec::new();
-    collect_toml_leaves(document.as_table(), &mut Vec::new(), &mut leaves);
+    collect_toml_leaves(table, &mut prefix, &mut leaves);
     // A valid value's removal can never fix a failure elsewhere, so the first
     // leaf whose removal makes parsing succeed is the culprit. Removing a bad
     // required setting instead surfaces a "missing field" error, so we never
@@ -2865,6 +2968,8 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use enum_iterator::all;
+    use lsp_types::Position;
+    use lsp_types::Range;
     use pretty_assertions::assert_eq;
     use pyrefly_build::source_db::LiveSourceDatabase;
     use pyrefly_python::module_path::ModuleStyle;
@@ -2960,6 +3065,15 @@ mod tests {
 
         fn get_default_config_name(&self) -> Option<ConfigName> {
             self.default_config_name.dupe()
+        }
+
+        fn get_config_names(&self) -> Vec<ConfigName> {
+            match &self.reloaded_configs {
+                Some(reloaded) if self.reloaded.load(Ordering::Relaxed) => reloaded.keys(),
+                _ => self.configs.keys(),
+            }
+            .cloned()
+            .collect()
         }
     }
 
@@ -3086,6 +3200,20 @@ mod tests {
     }
 
     #[test]
+    fn test_bundled_typeshed_version_warning_is_located_at_config_file() {
+        let root = TempDir::new().unwrap();
+        let path = root.path().join(ConfigFile::PYREFLY_FILE_NAME);
+        fs::write(&path, "python-version = \"3.9\"\n").unwrap();
+
+        let (config, _) = ConfigFile::from_file(&path);
+        let warning = config
+            .bundled_typeshed_version_warning()
+            .expect("expected a warning for Python 3.9");
+
+        assert_eq!(warning.location().unwrap().path, path.absolutize());
+    }
+
+    #[test]
     fn test_configure_does_not_warn_when_custom_typeshed_is_configured() {
         let mut config = ConfigFile::default();
         config.interpreters.skip_interpreter_query = true;
@@ -3169,7 +3297,6 @@ mod tests {
              ignore-missing-imports = []
              ignore-errors-in-generated-code = false
              infer-with-first-use = false
-             strict-callable-subtyping = false
              [sub-config.errors]
              assert-type = false
              invalid-yield = false
@@ -3195,6 +3322,7 @@ mod tests {
                 enable_fallback_search_path: false,
                 disable_project_excludes_heuristics: false,
                 disable_pythonpath_warning: false,
+                disable_path_interpreter_warning: false,
                 import_root: None,
                 build_system: Default::default(),
                 use_ignore_files: true,
@@ -3226,6 +3354,7 @@ mod tests {
                     python_interpreter_find_command: None,
                     conda_environment: None,
                     skip_interpreter_query: false,
+                    run_python_for_environment: false,
                 },
                 root: ConfigBase {
                     preset: None,
@@ -3238,7 +3367,6 @@ mod tests {
                     ignore_errors_in_generated_code: Some(true),
                     infer_with_first_use: None,
                     pytorch_efficiency_lints: None,
-                    strict_callable_subtyping: None,
                     strict_partial_subtyping: None,
                     replace_imports_with_any: Some(vec![ModuleWildcard::new("fibonacci").unwrap()]),
                     ignore_missing_imports: Some(vec![ModuleWildcard::new("sprout").unwrap()]),
@@ -3275,7 +3403,6 @@ mod tests {
                         ignore_errors_in_generated_code: Some(false),
                         infer_with_first_use: Some(false),
                         pytorch_efficiency_lints: None,
-                        strict_callable_subtyping: Some(false),
                         strict_partial_subtyping: None,
                         replace_imports_with_any: Some(Vec::new()),
                         ignore_missing_imports: Some(Vec::new()),
@@ -3623,6 +3750,7 @@ mod tests {
             enable_fallback_search_path: false,
             disable_project_excludes_heuristics: false,
             disable_pythonpath_warning: false,
+            disable_path_interpreter_warning: false,
             import_root: None,
             use_ignore_files: true,
             script_command: None,
@@ -3637,6 +3765,7 @@ mod tests {
                 python_interpreter_find_command: None,
                 conda_environment: None,
                 skip_interpreter_query: false,
+                run_python_for_environment: false,
             },
             root: Default::default(),
             source_db: Default::default(),
@@ -3712,6 +3841,7 @@ mod tests {
                 python_interpreter_find_command: None,
                 conda_environment: None,
                 skip_interpreter_query: false,
+                run_python_for_environment: false,
             },
             search_path_from_args: Vec::new(),
             reveal_type_qualified_names: false,
@@ -3721,6 +3851,7 @@ mod tests {
             enable_fallback_search_path: false,
             disable_project_excludes_heuristics: false,
             disable_pythonpath_warning: false,
+            disable_path_interpreter_warning: false,
             use_ignore_files: true,
             script_command: None,
             output_format: Some(OutputFormat::Json),
@@ -3866,6 +3997,55 @@ mod tests {
         assert_eq!(
             toml_error_span::<PyProject>(config_str, &err),
             Some(value_start..value_start + "\"true\"".len())
+        );
+    }
+
+    #[test]
+    fn test_from_file_pyproject_toml_errors_have_location_and_clean_message() {
+        let root = TempDir::new().unwrap();
+        let path = root.path().join(ConfigFile::PYPROJECT_FILE_NAME);
+
+        fs::write(&path, "[project]\nname = \"demo\"\n[tool.pyrefly\n").unwrap();
+        let (config, errors) = ConfigFile::from_file(&path);
+        assert!(matches!(config.source, ConfigSource::FailedParse(_)));
+        assert_eq!(errors.len(), 1);
+        let loc = errors[0].location().expect("expected error location");
+        assert_eq!(loc.path, path.absolutize());
+        assert_eq!(loc.range.unwrap().start.line, 2);
+        let msg = errors[0].get_message();
+        assert!(
+            !msg.contains("  |") && msg.contains("unclosed table"),
+            "{msg}"
+        );
+        let terminal_message = errors[0].to_string();
+        assert!(terminal_message.contains(": TOML parse error at line 3, column "));
+        assert!(terminal_message.contains("\n3 | [tool.pyrefly\n"));
+
+        fs::write(
+            &path,
+            "[tool.pyrefly]\npreset = \"strict\"\npytorch-efficiency-lints = \"true\"\n",
+        )
+        .unwrap();
+        let (_, errors) = ConfigFile::from_file(&path);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(
+            errors[0].location().unwrap().range,
+            Some(Range::new(Position::new(2, 27), Position::new(2, 33)))
+        );
+        assert!(errors[0].get_message().contains("expected a boolean"));
+    }
+
+    #[test]
+    fn test_from_file_error_range_uses_utf16_columns() {
+        let root = TempDir::new().unwrap();
+        let path = root.path().join(ConfigFile::PYREFLY_FILE_NAME);
+        // LSP columns count UTF-16 code units, and the emoji takes two of them.
+        fs::write(&path, "check-unannotated-defs = \"\u{1F600}\"\n").unwrap();
+        let (_, errors) = ConfigFile::from_file(&path);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(
+            errors[0].location().unwrap().range,
+            Some(Range::new(Position::new(0, 25), Position::new(0, 29)))
         );
     }
 
@@ -4133,7 +4313,6 @@ output-format = "omit-errors"
                 ignore_errors_in_generated_code: Some(false),
                 infer_with_first_use: Some(true),
                 pytorch_efficiency_lints: None,
-                strict_callable_subtyping: Some(false),
                 strict_partial_subtyping: Some(false),
                 extras: Default::default(),
                 permissive_ignores: Some(false),
@@ -4196,6 +4375,79 @@ output-format = "omit-errors"
     }
 
     #[test]
+    fn test_can_report() {
+        let enable_import_cycle = || {
+            Some(ErrorDisplayConfig::new(HashMap::from([(
+                ErrorKind::ImportCycle,
+                Severity::Error,
+            )])))
+        };
+        let config_name: ConfigName = serde_json::from_str("\"target\"").unwrap();
+        let configs = [
+            (ConfigFile::default(), false),
+            (
+                ConfigFile {
+                    root: ConfigBase {
+                        errors: Some(ErrorDisplayConfig::new(HashMap::from([(
+                            ErrorKind::ImportCycle,
+                            Severity::Ignore,
+                        )]))),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                false,
+            ),
+            (
+                ConfigFile {
+                    root: ConfigBase {
+                        errors: enable_import_cycle(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                true,
+            ),
+            (
+                ConfigFile {
+                    sub_configs: vec![SubConfig {
+                        matches: Glob::new("tests/**".to_owned()).unwrap().into(),
+                        settings: ConfigBase {
+                            errors: enable_import_cycle(),
+                            ..Default::default()
+                        },
+                    }],
+                    ..Default::default()
+                },
+                true,
+            ),
+            (
+                ConfigFile {
+                    source_db: Some(ArcId::new(Box::new(TestSourceDatabase {
+                        configs: HashMap::from([(
+                            config_name,
+                            serde_json::json!({"errors": {"import-cycle": "error"}}),
+                        )]),
+                        ..Default::default()
+                    }))),
+                    ..Default::default()
+                },
+                true,
+            ),
+        ];
+        for (index, (mut config, expected)) in configs.into_iter().enumerate() {
+            config.configure();
+            assert_eq!(
+                config.can_report(ErrorKind::ImportCycle),
+                expected,
+                "config {index}"
+            );
+        }
+        // A kind whose default severity is enabled can always be reported.
+        assert!(ConfigFile::default().can_report(ErrorKind::BadAssignment));
+    }
+
+    #[test]
     fn test_target_config_replaces_sub_configs() {
         let config_name: ConfigName = serde_json::from_str("\"target\"").unwrap();
         let mut config = ConfigFile {
@@ -4212,7 +4464,6 @@ output-format = "omit-errors"
                 check_unannotated_defs: Some(true),
                 infer_return_types: Some(InferReturnTypes::Checked),
                 infer_with_first_use: Some(true),
-                strict_callable_subtyping: Some(false),
                 ..Default::default()
             },
             sub_configs: vec![SubConfig {
@@ -4253,7 +4504,6 @@ output-format = "omit-errors"
         assert!(!config.check_unannotated_defs(&path));
         assert_eq!(config.infer_return_types(&path), InferReturnTypes::Never);
         assert!(config.infer_with_first_use(&path));
-        assert!(!config.strict_callable_subtyping(&path));
 
         assert!(
             config.replace_imports_with_any(Some(&path), ModuleName::from_str("target.module"))
@@ -4304,7 +4554,7 @@ output-format = "omit-errors"
                 )]))),
                 check_unannotated_defs: Some(false),
                 infer_with_first_use: Some(true),
-                strict_callable_subtyping: Some(true),
+                strict_partial_subtyping: Some(true),
                 ..Default::default()
             },
             sub_configs: vec![SubConfig {
@@ -4339,11 +4589,11 @@ output-format = "omit-errors"
         assert!(config.check_unannotated_defs(&path));
         let errors = config.errors(&path);
         assert_eq!(errors.severity(ErrorKind::BadAssignment), Severity::Warn);
-        // The default config sets these to `false` and `warn`. Neither it nor the
-        // sub-config applies, so they come from the root and the built-in default.
+        // The target omits strict-partial-subtyping and bad-return. They fall back to the
+        // root and built-in defaults, not the default config or matching sub-config.
+        assert!(config.strict_partial_subtyping(&path));
         assert!(config.infer_with_first_use(&path));
         assert_eq!(errors.severity(ErrorKind::BadReturn), Severity::Error);
-        assert!(config.strict_callable_subtyping(&path));
     }
 
     #[test]
@@ -4958,7 +5208,6 @@ output-format = "omit-errors"
             errors.severity(ErrorKind::UnannotatedReturn),
             Severity::Ignore
         );
-        assert!(config.strict_callable_subtyping(&path));
         assert!(config.strict_partial_subtyping(&path));
     }
 
@@ -5037,9 +5286,11 @@ output-format = "omit-errors"
         };
         config.configure();
 
-        let errors = config.errors(&test_path("foo.py"));
+        let path = test_path("foo.py");
+        let errors = config.errors(&path);
         assert_eq!(errors.severity(ErrorKind::UnusedIgnore), Severity::Error);
         assert_eq!(errors.severity(ErrorKind::UnusedParameter), Severity::Hint);
+        assert!(config.strict_partial_subtyping(&path));
     }
 
     #[test]
@@ -6072,6 +6323,7 @@ output-format = "omit-errors"
                 python_interpreter_find_command: None,
                 conda_environment: None,
                 skip_interpreter_query: false,
+                run_python_for_environment: false,
             },
             project_includes: ConfigFile::default_project_includes(),
             ..Default::default()
@@ -6110,7 +6362,6 @@ output-format = "omit-errors"
                 ignore_errors_in_generated_code: Some(false),
                 infer_with_first_use: Some(true),
                 pytorch_efficiency_lints: None,
-                strict_callable_subtyping: Some(false),
                 strict_partial_subtyping: Some(false),
                 extras: Default::default(),
                 permissive_ignores: Some(false),
@@ -6157,7 +6408,6 @@ output-format = "omit-errors"
                 ignore_errors_in_generated_code: Some(false),
                 infer_with_first_use: Some(true),
                 pytorch_efficiency_lints: None,
-                strict_callable_subtyping: Some(false),
                 strict_partial_subtyping: Some(false),
                 extras: Default::default(),
                 permissive_ignores: Some(false),
@@ -6774,6 +7024,25 @@ bad-override = "error"
             config.extended_config_paths,
             vec![root.path().join("base.toml")]
         );
+    }
+
+    #[test]
+    fn test_extends_reports_broken_base_on_one_line() {
+        let root = TempDir::new().unwrap();
+        let child = root.path().join(ConfigFile::PYREFLY_FILE_NAME);
+        fs::write(&child, "extends = \"base.toml\"\n").unwrap();
+        fs::write(root.path().join("base.toml"), "[broken\n").unwrap();
+
+        let (_, errors) = ConfigFile::from_file(&child);
+
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].location().unwrap().path, child.absolutize());
+        let message = errors[0].get_message();
+        assert!(
+            !message.contains('\n') && message.contains("unclosed table"),
+            "{message}"
+        );
+        assert!(errors[0].to_string().contains("\n1 | [broken\n"));
     }
 
     #[test]

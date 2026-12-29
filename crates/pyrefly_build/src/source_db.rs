@@ -140,6 +140,17 @@ pub trait SourceDatabase: Send + Sync + fmt::Debug {
         origin: Option<&Path>,
         style_filter: Option<ModuleStyle>,
     ) -> Option<ModulePath>;
+    /// Find what `module` resolves to without shape stubs, which is the module beneath a partial
+    /// shape-stub file for `module`. Never returns a shape stub.
+    fn lookup_upstream(
+        &self,
+        module: ModuleName,
+        origin: Option<&Path>,
+        style_filter: Option<ModuleStyle>,
+    ) -> Option<ModulePath> {
+        self.lookup(module, origin, style_filter)
+            .filter(|path| !path.is_shape_stub(module))
+    }
     /// Get the handle for the given module path, including its Python platform and version
     /// settings.
     fn handle_from_module_path(&self, module_path: &ModulePath) -> Option<Handle>;
@@ -190,4 +201,6 @@ pub trait LiveSourceDatabase: SourceDatabase {
     /// the result once and key their own cache on the [`ConfigName`], since
     /// there may be many targets per config and many lookups per target.
     fn get_config(&self, name: &ConfigName) -> Option<serde_json::Value>;
+    /// The names of every config that [`Self::get_config`] can return.
+    fn get_config_names(&self) -> Vec<ConfigName>;
 }

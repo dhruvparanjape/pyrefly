@@ -53,6 +53,7 @@ use pyrefly_types::quantified::QuantifiedIdentity;
 use pyrefly_types::quantified::QuantifiedKind;
 use pyrefly_types::quantified::QuantifiedOrigin;
 use pyrefly_types::type_level_dsl::ParsedTypeShapeDslFunction;
+use pyrefly_types::type_var::PreInferenceVariance;
 use pyrefly_types::type_var::Restriction;
 use pyrefly_types::types::AnyStyle;
 use pyrefly_types::types::BoundMethod;
@@ -181,7 +182,7 @@ impl OverrideCorrespondence {
             AnnotationTarget::Return(_) => Some(Self::Return),
             AnnotationTarget::ArgsParam(_) => Some(Self::Varargs),
             AnnotationTarget::KwargsParam(_) => Some(Self::Kwargs),
-            AnnotationTarget::Param(name) => {
+            AnnotationTarget::Param(name) | AnnotationTarget::InitReceiver(name) => {
                 let params = &def.parameters;
                 if let Some(index) = params.posonlyargs.iter().position(|p| &p.name().id == name) {
                     return Some(Self::PositionalOnly(index));
@@ -481,8 +482,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         defs,
                         errors,
                     );
-                    // The implementation's signature is checked by
-                    // `BindingExpect::OverloadImplementation`.
+                    // The signatures are checked against each other and the implementation by
+                    // `BindingExpect::OverloadConsistency`.
                     Type::Overload(Overload {
                         signatures: sigs.mapped(|(_, sig)| sig),
                         metadata: Box::new(metadata),
@@ -668,23 +669,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 .next()
                 .is_some_and(|p| !p.is_variadic() && p.annotation().is_none())
         {
-            if let Some(cls) = &defining_cls {
+            if defining_cls.is_some() {
                 // An earlier alias can bind an instance while classmethod binds a class.
                 // Quantify the receiver so each call retains its own return type.
-                let mut instance = self.heap.mk_class_type(self.as_class_type_unchecked(cls));
-                // The bound accepts every specialization of the defining class.
-                instance.subst_mut_fn(&mut |q| {
-                    Some(Quantified::as_gradual_type_helper(q.kind(), None, self))
-                });
-                let class = self.heap.mk_type_of(instance.clone());
-                let receiver = Quantified::receiver(
+                let receiver = Quantified::type_var(
+                    Name::new_static("Receiver"),
                     QuantifiedIdentity::new(
                         self.module().key(),
                         AnchorIndex::first(QuantifiedAnchor::Function(def_index)),
                         QuantifiedOrigin::MethodReceiver,
                     ),
-                    Name::new_static("Receiver"),
-                    self.unions(vec![instance, class]),
+                    PreInferenceVariance::Undefined,
                 );
                 self_type = Some(self.heap.mk_quantified(receiver.clone()));
                 receiver_tparam = Some(receiver);
@@ -1562,7 +1557,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     let owner = Owner::new();
                     let upper_mp = qs
                         .iter()
-                        .map(|q| (*q, owner.push(q.upper_bound(self, self.heap))))
+                        .map(|q| (q.id(), owner.push(q.upper_bound(self, self.heap))))
                         .collect();
                     let upper_ty = expected_ty.clone().subst(&upper_mp);
                     let default_errors = self.error_collector();
@@ -1929,7 +1924,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let paramspec = if let Some(q) = &paramspec_args
             && paramspec_args == paramspec_kwargs
         {
-            Some((**q).clone())
+            Some(q.clone())
         } else if paramspec_args != paramspec_kwargs {
             if paramspec_args.is_some() != paramspec_kwargs.is_some() {
                 self.error(
@@ -2131,7 +2126,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 if matches!(
                     q.identity().origin,
                     QuantifiedOrigin::SelfOf | QuantifiedOrigin::UnboundMethodSelf
-                ) && let Restriction::Bound(bound) = q.restriction(self) =>
+                ) && let Restriction::Bound(bound) = &*q.restriction(self) =>
             {
                 Some(bound.clone())
             }
@@ -2315,7 +2310,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             // the type isn't callable.
             let substitution_map: SmallMap<_, _> = new_tparams
                 .iter()
-                .map(|p| (p, p.as_gradual_type(self)))
+                .map(|p| (p.id(), p.as_gradual_type(self)))
                 .collect();
             return inferred_ty.subst(&substitution_map.iter().map(|(k, v)| (*k, v)).collect());
         }
@@ -2465,9 +2460,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 n
             };
 
-            let is_q = |ty: &Type| matches!(ty, Type::Quantified(x) if **x == *q);
+            let is_q = |ty: &Type| matches!(ty, Type::Quantified(x) if *x == *q);
             if q.kind() == QuantifiedKind::TypeVar
-                && !matches!(q.restriction(self), Restriction::Constraints(_))
+                && !matches!(*q.restriction(self), Restriction::Constraints(_))
                 && signature_types().map(&occurrences).sum::<usize>() == 1
                 && signature_types().any(|ty| match ty {
                     Type::Union(union) => union.members.iter().any(is_q),
@@ -2480,7 +2475,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     ErrorKind::UnnecessaryTypeVar,
                     format!(
                         "Type variable `{}` appears only once in the signature of `{name}`",
-                        q.name
+                        q.name()
                     ),
                 );
             }
@@ -2507,7 +2502,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     ErrorKind::PossiblyUnsolvedTypeVar,
                     format!(
                         "Type variable `{}` may go unsolved if a call to `{name}` omits argument `{}`",
-                        q.name,
+                        q.name(),
                         first
                             .name()
                             .expect("parameters of a function definition are named"),
@@ -2803,22 +2798,32 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         acc
     }
 
-    /// If `implementation` implements the `@overload` definitions before it, check that its
-    /// signature is consistent with theirs.
-    pub(crate) fn check_overload_implementation(
+    /// If `function` ends an overload set, check the set's signatures against each other and, if
+    /// `function` is their implementation, against it. The set ends at an implementation, or at
+    /// the last `@overload` definition of a chain without one.
+    pub(crate) fn check_overload_consistency(
         &self,
-        implementation: Idx<KeyDecoratedFunction>,
+        function: Idx<KeyDecoratedFunction>,
         predecessor: Idx<Key>,
         errors: &ErrorCollector,
     ) {
-        let undecorated = self.get_idx(self.bindings().get(implementation).undecorated_idx);
-        if undecorated.metadata.flags.is_overload {
+        let function_binding = self.bindings().get(function);
+        let undecorated = self.get_idx(function_binding.undecorated_idx);
+        let is_overload = undecorated.metadata.flags.is_overload;
+        if is_overload && function_binding.successor.is_some() {
             return;
         }
-        // With a single overload, there is no overloaded type to check against, and building the
+        let mut overloads = self.preceding_overloads(&mut Some(predecessor));
+        if is_overload {
+            overloads.push((
+                self.function_name_range(function_binding.undecorated_idx),
+                (*self.get_idx(function)).clone(),
+                undecorated.metadata.clone(),
+            ));
+        }
+        // With a single overload, there is no overloaded type to check, and building the
         // function's type reports that.
-        let Ok(overloads) = Vec1::try_from_vec(self.preceding_overloads(&mut Some(predecessor)))
-        else {
+        let Ok(overloads) = Vec1::try_from_vec(overloads) else {
             return;
         };
         if overloads.len() == 1 {
@@ -2831,17 +2836,18 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             overloads,
             &silent,
         );
-        self.check_signature_consistency(&sigs, self.get_idx(implementation), undecorated, errors);
+        self.check_overlapping_overloads(&sigs, errors);
+        if !is_overload {
+            self.check_signature_consistency(&sigs, self.get_idx(function), undecorated, errors);
+        }
     }
 
     // Given the index to a function binding, return the previous function binding, if any.
     fn step_pred(&self, pred: &mut Option<Idx<Key>>) -> Option<Idx<KeyDecoratedFunction>> {
         let pred_idx = (*pred)?;
         let mut b = self.bindings().get(pred_idx);
-        while let Binding::Forward(k) | Binding::PromoteForward(k) | Binding::ForwardToFirstUse(k) =
-            b
-        {
-            b = self.bindings().get(*k);
+        while let Some(k) = b.forward_target() {
+            b = self.bindings().get(k);
         }
         if let Binding::Function {
             decorated_idx,
@@ -2862,7 +2868,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         ts: Vec1<(TextRange, Type, FuncMetadata)>,
         errors: &ErrorCollector,
     ) -> Vec1<(TextRange, OverloadType)> {
-        let signatures = ts.mapped(|(range, t, metadata)| {
+        ts.mapped(|(range, t, metadata)| {
             (
                 range,
                 match t {
@@ -2924,9 +2930,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     }
                 },
             )
-        });
-        self.check_overlapping_overloads(&signatures, errors);
-        signatures
+        })
     }
 
     /// Check overload coverage and return compatibility independently of an implementation.
@@ -3110,12 +3114,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if matches!(domain, Type::ClassType(cls) if cls.is(KnownClass::Object)) {
             return Some(true);
         }
-        let class = match value {
-            Type::ClassType(cls) if self.predicate_nominal_class(cls) => cls,
-            Type::Literal(lit) => lit.value.general_class_type(self.stdlib),
-            Type::None => self.stdlib.none_type(),
-            _ => return None,
-        };
+        let class = value
+            .general_class_type(self)
+            .filter(|cls| self.predicate_nominal_class(cls))?;
         let mut unknown = false;
         for ty in domain.as_unions() {
             let member = match ty {
@@ -3319,7 +3320,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     fn subst_function(&self, tparams: &TParams, func: Function) -> Function {
         let mp = tparams
             .as_vec()
-            .map(|p| (p, p.upper_bound(self, self.heap)));
+            .map(|p| (p.id(), p.upper_bound(self, self.heap)));
         match self
             .heap
             .mk_function(func)
@@ -3644,19 +3645,29 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     /// Whether the first parameter of `function` can accept `receiver`. Type parameters on both
     /// sides are replaced with `Any`, so this is false only if no specialization of `function`
-    /// could accept the receiver. As with the receiver of a non-overloaded call, a protocol class
-    /// may bind its classmethods even though it cannot be passed explicitly where `type[P]` is
-    /// expected.
+    /// could accept the receiver. The exception is a receiver that is itself a type variable, such
+    /// as `Self`: all that is known about it is its bound, which has to be accepted. As with the
+    /// receiver of a non-overloaded call, a protocol class may bind its classmethods even though it
+    /// cannot be passed explicitly where `type[P]` is expected.
     pub(crate) fn accepts_receiver(&self, function: &Function, receiver: &Type) -> bool {
         let any = self.heap.mk_any_implicit();
-        let erase_tparams = |ty: &Type| {
-            let mut ty = ty.clone();
+        let erase_tparams = |mut ty: Type| {
             ty.subst_mut_fn(&mut |_| Some(any.clone()));
             ty
         };
+        let receiver_instance = match receiver {
+            Type::Type(instance) => instance,
+            instance => instance,
+        };
+        let mut known = receiver.clone();
+        if let Some((type_var, _)) = receiver_instance.as_quantified() {
+            let bound = type_var.upper_bound(self, self.heap);
+            known.subst_mut_fn(&mut |q| (q == type_var).then(|| bound.clone()));
+        }
+        let known = erase_tparams(known);
         function.signature.get_first_param().is_none_or(|param| {
             matches!(
-                self.is_subset_eq_with_reason(&erase_tparams(receiver), &erase_tparams(param)),
+                self.is_subset_eq_with_reason(&known, &erase_tparams(param.clone())),
                 Ok(()) | Err(SubsetError::TypeOfProtocolNeedsConcreteClass(_))
             )
         })
@@ -3740,44 +3751,37 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     metadata: func.metadata.clone(),
                 })
             }),
-            BoundMethodType::Forall(forall) => forall
-                .body
-                .signature
-                .split_first_param(&mut owner)
-                .map(|(param, c)| {
-                    let c = if skip_instantiation {
-                        c
-                    } else {
-                        self.instantiate_callable_self(&forall.tparams, obj, param, c, is_subset)
-                    };
-                    self.heap.mk_forall(Forall {
-                        tparams: forall.tparams.clone(),
-                        body: Forallable::Function(Function {
-                            signature: c,
-                            metadata: forall.body.metadata.clone(),
-                        }),
-                    })
-                }),
-            BoundMethodType::Overload(overload) => overload
-                .signatures
-                .try_mapped_ref(|x| match x {
-                    OverloadType::Function(f) => f
-                        .signature
-                        .strip_first_param()
-                        .map(|c| {
-                            OverloadType::Function(Function {
-                                signature: c,
-                                metadata: f.metadata.clone(),
-                            })
-                        })
-                        .ok_or(()),
-                    OverloadType::Forall(forall) => forall
-                        .body
-                        .signature
-                        .split_first_param(&mut owner)
-                        .map(|(param, c)| {
+            BoundMethodType::Forall(forall) => {
+                let (param, c) = forall.body.signature.split_first_param(&mut owner)?;
+                let c = if skip_instantiation {
+                    c
+                } else {
+                    self.instantiate_callable_self(&forall.tparams, obj, param, c, is_subset)?
+                };
+                Some(self.heap.mk_forall(Forall {
+                    tparams: forall.tparams.clone(),
+                    body: Forallable::Function(Function {
+                        signature: c,
+                        metadata: forall.body.metadata.clone(),
+                    }),
+                }))
+            }
+            BoundMethodType::Overload(overload) => {
+                // Binding fails if any signature has no first parameter. Otherwise, the bound
+                // method keeps the signatures whose first parameter accepts `obj`, and binding
+                // fails if there are none.
+                let signatures = overload
+                    .signatures
+                    .iter()
+                    .map(|x| match x {
+                        OverloadType::Function(f) => Some(Some(OverloadType::Function(Function {
+                            signature: f.signature.strip_first_param()?,
+                            metadata: f.metadata.clone(),
+                        }))),
+                        OverloadType::Forall(forall) => {
+                            let (param, c) = forall.body.signature.split_first_param(&mut owner)?;
                             let c = if skip_instantiation {
-                                c
+                                Some(c)
                             } else {
                                 self.instantiate_callable_self(
                                     &forall.tparams,
@@ -3787,23 +3791,25 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                                     is_subset,
                                 )
                             };
-                            OverloadType::Forall(Forall {
-                                tparams: forall.tparams.clone(),
-                                body: Function {
-                                    signature: c,
-                                    metadata: forall.body.metadata.clone(),
-                                },
-                            })
-                        })
-                        .ok_or(()),
-                })
-                .ok()
-                .map(|signatures| {
-                    Type::Overload(Overload {
-                        signatures,
-                        metadata: overload.metadata.clone(),
+                            Some(c.map(|c| {
+                                OverloadType::Forall(Forall {
+                                    tparams: forall.tparams.clone(),
+                                    body: Function {
+                                        signature: c,
+                                        metadata: forall.body.metadata.clone(),
+                                    },
+                                })
+                            }))
+                        }
                     })
-                }),
+                    .collect::<Option<Vec<_>>>()?;
+                let signatures =
+                    Vec1::try_from_vec(signatures.into_iter().flatten().collect()).ok()?;
+                Some(Type::Overload(Overload {
+                    signatures,
+                    metadata: overload.metadata.clone(),
+                }))
+            }
         }
     }
 
@@ -3823,17 +3829,18 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         match t {
             // Callable variants have no BoundMethodType equivalent, handle inline.
             Type::Forall(forall) => match &forall.body {
-                Forallable::Callable(c) => c.split_first_param(&mut owner).map(|(param, c)| {
+                Forallable::Callable(c) => {
+                    let (param, c) = c.split_first_param(&mut owner)?;
                     let c = if skip_instantiation {
                         c
                     } else {
-                        self.instantiate_callable_self(&forall.tparams, obj, param, c, is_subset)
+                        self.instantiate_callable_self(&forall.tparams, obj, param, c, is_subset)?
                     };
-                    self.heap.mk_forall(Forall {
+                    Some(self.heap.mk_forall(Forall {
                         tparams: forall.tparams.clone(),
                         body: Forallable::Callable(c),
-                    })
-                }),
+                    }))
+                }
                 Forallable::Function(f) => self.bind_bound_method_type(
                     &BoundMethodType::Forall(Forall {
                         tparams: forall.tparams.clone(),
@@ -3872,7 +3879,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         self_param: &Type,
         callable: Callable,
         is_subset: &mut dyn FnMut(&Type, &Type) -> bool,
-    ) -> Callable {
+    ) -> Option<Callable> {
         self.solver().instantiate_callable_self(
             tparams,
             self_obj,

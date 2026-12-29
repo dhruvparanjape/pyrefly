@@ -41,6 +41,7 @@ use vec1::Vec1;
 use crate::alt::class::class_field::ClassField;
 use crate::alt::types::pydantic::PydanticModelKind;
 use crate::alt::types::pydantic::PydanticValidationFlags;
+use crate::binding::django::DjangoManagerMeta;
 use crate::binding::pydantic::PydanticAliasGenerator;
 use crate::error::collector::ErrorCollector;
 
@@ -137,6 +138,7 @@ pub(crate) struct ClassMetadata {
     is_factory_boy_factory: bool,
     /// Whether this class is a metaclass (i.e., a subclass of `type`).
     is_metaclass: bool,
+    has_type_lookup_marker: bool,
     explicit_slots: ExplicitSlots,
 }
 
@@ -223,6 +225,7 @@ static RECURSIVE_CLASS_METADATA: ClassMetadata = ClassMetadata {
     is_factory_boy_factory: false,
     django_rest_framework_serializer_kind: None,
     is_metaclass: false,
+    has_type_lookup_marker: false,
     explicit_slots: ExplicitSlots::Absent,
 };
 
@@ -254,6 +257,7 @@ impl ClassMetadata {
         is_marshmallow_schema: bool,
         is_factory_boy_factory: bool,
         is_metaclass: bool,
+        has_type_lookup_marker: bool,
         explicit_slots: ExplicitSlots,
     ) -> ClassMetadata {
         ClassMetadata {
@@ -283,8 +287,13 @@ impl ClassMetadata {
             is_marshmallow_schema,
             is_factory_boy_factory,
             is_metaclass,
+            has_type_lookup_marker,
             explicit_slots,
         }
+    }
+
+    pub(crate) fn has_type_lookup_marker(&self) -> bool {
+        self.has_type_lookup_marker
     }
 
     pub(crate) fn recursive() -> &'static Self {
@@ -334,6 +343,15 @@ impl ClassMetadata {
     pub(crate) fn is_django_rest_framework_model_serializer(&self) -> bool {
         self.django_rest_framework_serializer_kind
             == Some(DjangoRestFrameworkSerializerKind::ModelSerializer)
+    }
+
+    /// Whether the class belongs to a framework that uses a nested `Meta` class for configuration.
+    /// Child classes define their own `Meta` without inheriting from the parent's `Meta`.
+    pub(crate) fn uses_nested_meta_config(&self) -> bool {
+        self.is_django_model()
+            || self.is_marshmallow_schema
+            || self.is_factory_boy_factory
+            || self.is_django_rest_framework_model_serializer()
     }
 
     /// Whether this class is a metaclass (i.e., a subclass of `type`).
@@ -757,6 +775,8 @@ pub(crate) struct DjangoModelMetadata {
     pub(crate) foreign_key_like_fields: Vec<Name>,
     /// Names of fields with choices=...
     pub(crate) fields_with_choices: Vec<Name>,
+    /// The model's own `Meta` declaration, before Django applies inheritance.
+    pub(crate) manager_meta: Option<DjangoManagerMeta>,
 }
 
 #[derive(Clone, Debug, TypeEq, PartialEq, Eq, Default)]

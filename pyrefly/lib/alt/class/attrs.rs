@@ -21,6 +21,7 @@ use pyrefly_types::callable::Param;
 use pyrefly_types::class::Class;
 use pyrefly_types::class::ClassType;
 use pyrefly_types::env::TypeEnv;
+use pyrefly_types::function::FuncDefId;
 use pyrefly_types::function::FunctionKind;
 use pyrefly_types::keywords::DataclassFieldDefault;
 use pyrefly_types::keywords::DataclassFieldKeywords;
@@ -64,6 +65,11 @@ pub(crate) fn is_attrs_nothing(ty: &Type) -> bool {
         _ => return false,
     };
     class.is(KnownClass::AttrNothing) || class.is(KnownClass::AttrsNothing)
+}
+
+/// Whether the function is defined in the `attr` or `attrs` module.
+pub(crate) fn is_attrs_function(id: &FuncDefId) -> bool {
+    id.module_name() == ModuleName::attr() || id.module_name() == ModuleName::attrs()
 }
 
 /// Recognizes `attr.setters.frozen` / `attrs.setters.frozen` (an `on_setattr` hook that makes an
@@ -113,6 +119,19 @@ fn attrs_type_is_frozen_setter(ty: &Type, env: &dyn TypeEnv) -> bool {
         Type::Union(u) => u.members.iter().any(frozen),
         _ => false,
     }
+}
+
+/// Whether attrs `on_setattr` hooks make a field read-only, or `None` if no hook applies to it. A
+/// per-field `on_setattr` overrides the class-level one, so a field declared with e.g.
+/// `setters.NO_OP` stays writable.
+pub(crate) fn attrs_setattr_frozen(
+    dm: &DataclassMetadata,
+    name: &Name,
+    field_kws: Option<&DataclassFieldKeywords>,
+) -> Option<bool> {
+    field_kws
+        .and_then(|kws| kws.attrs_setattr_frozen)
+        .or_else(|| (dm.kws.attrs_setattr_frozen && dm.fields.contains_key(name)).then_some(true))
 }
 
 /// The `__init__`/`__replace__` parameter name attrs derives for a field. attrs strips leading
@@ -174,11 +193,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     pub(crate) fn field_specifiers_reference_attrs(field_specifiers: &[CalleeKind]) -> bool {
         field_specifiers.iter().any(|callee| {
-            matches!(callee,
-                CalleeKind::Function(FunctionKind::Def(id))
-                    if id.module_name() == ModuleName::attr()
-                        || id.module_name() == ModuleName::attrs()
-            )
+            matches!(callee, CalleeKind::Function(FunctionKind::Def(id)) if is_attrs_function(id))
         })
     }
 

@@ -237,6 +237,216 @@ i = h()
 }
 
 #[test]
+fn test_generic_type_alias_hints() {
+    for (code, expected_label, expected_annotation) in [
+        (
+            r#"
+type ls[T] = list[T] | set[T]
+def f[T](x: ls[T]):
+    return x
+"#,
+            " -> list[T] | set[T]",
+            " -> list[T] | set[T]",
+        ),
+        (
+            r#"
+type ls[T] = list[T] | set[T]
+def f(x: ls[int]):
+    return x
+"#,
+            " -> list[int] | set[int]",
+            " -> list[int] | set[int]",
+        ),
+        (
+            r#"
+type Pair[A, B] = tuple[A, B] | dict[A, B]
+def f[T, U](x: Pair[U, T]):
+    return x
+"#,
+            " -> dict[U, T] | tuple[U, T]",
+            " -> dict[U, T] | tuple[U, T]",
+        ),
+        (
+            r#"
+type ls[T] = list[T] | set[T]
+def f[T](x: ls[T]) -> ls[T]:
+    return x
+result = f([1])
+"#,
+            ": list[int] | set[int]",
+            ": list[int] | set[int]",
+        ),
+        (
+            r#"
+from typing import TypeVar
+T = TypeVar("T")
+ls = list[T] | set[T]
+def f(x: ls[T]):
+    return x
+"#,
+            " -> list[T] | set[T]",
+            " -> list[T] | set[T]",
+        ),
+        (
+            r#"
+type Variadic[*Ts] = tuple[*Ts] | list[tuple[*Ts]]
+def f[*Us](x: Variadic[*Us]):
+    return x
+"#,
+            " -> list[tuple[*Us]] | tuple[*Us]",
+            " -> list[tuple[*Us]] | tuple[*Us]",
+        ),
+        (
+            r#"
+from typing import Callable
+type Callback[**P, R] = Callable[P, R] | None
+def f[**P, R](x: Callback[P, R]):
+    return x
+"#,
+            " -> ((ParamSpec(P)) -> R) | None",
+            " -> (Callable[P, R]) | None",
+        ),
+        (
+            r#"
+type Number = int | str
+def f(x: Number):
+    return x
+"#,
+            " -> Number",
+            " -> Number",
+        ),
+    ] {
+        let files = [("main", code)];
+        let (handles, state) = mk_multi_file_state_assert_no_errors(&files, Require::Exports);
+        let hints = state
+            .transaction()
+            .inlay_hints(&handles["main"], Default::default(), Default::default())
+            .unwrap();
+        assert_eq!(hints.len(), 1, "hints for {code}");
+        let hint = &hints[0];
+        let label: String = hint
+            .label_parts
+            .iter()
+            .map(|(text, _)| text.as_str())
+            .collect();
+        assert_eq!(label, expected_label, "label for {code}");
+        let edits = hint.edits.as_ref().expect("the hint is insertable");
+        assert_eq!(
+            edits.annotation, expected_annotation,
+            "annotation for {code}"
+        );
+        assert!(edits.imports.is_empty(), "imports for {code}");
+        let mut annotated = code.to_owned();
+        annotated.insert_str(usize::from(hint.position), &edits.annotation);
+        mk_multi_file_state_assert_no_errors(&[("main", &annotated)], Require::Exports);
+    }
+}
+
+#[test]
+fn test_generic_union_hint_with_function_local_argument() {
+    let code = r#"
+type Choice[T] = int | str
+
+def wrapper() -> int | str:
+    class Local: ...
+    def f(value: Choice[Local]):
+        return value
+    return f(42)
+"#;
+    let files = [("main", code)];
+    let (handles, state) = mk_multi_file_state_assert_no_errors(&files, Require::Exports);
+    let hints = state
+        .transaction()
+        .inlay_hints(&handles["main"], Default::default(), Default::default())
+        .unwrap();
+    assert_eq!(hints.len(), 1);
+    let hint = &hints[0];
+    let edits = hint
+        .edits
+        .as_ref()
+        .expect("the expanded union is insertable");
+    assert_eq!(edits.annotation, " -> int | str");
+    assert!(edits.imports.is_empty());
+    let mut annotated = code.to_owned();
+    annotated.insert_str(usize::from(hint.position), &edits.annotation);
+    mk_multi_file_state_assert_no_errors(&[("main", &annotated)], Require::Exports);
+}
+
+#[test]
+fn test_generic_union_hint_with_unspellable_expansion() {
+    let code = r#"
+type Choice[T] = list[T] | int
+
+def wrapper() -> None:
+    class Local: ...
+    def f(value: Choice[Local]):
+        return value
+"#;
+    let files = [("main", code)];
+    let (handles, state) = mk_multi_file_state_assert_no_errors(&files, Require::Exports);
+    let hints = state
+        .transaction()
+        .inlay_hints(&handles["main"], Default::default(), Default::default())
+        .unwrap();
+    assert_eq!(hints.len(), 1);
+    assert!(hints[0].edits.is_none());
+}
+
+#[test]
+fn test_annotation_edit_with_function_local_type() {
+    for (code, expected_label) in [
+        (
+            r#"
+from typing import Self
+
+def outer() -> None:
+    class Local:
+        def echo(self, value: Self):
+            return value
+    obj = Local()
+    obj.echo(obj)
+"#,
+            " -> Self",
+        ),
+        (
+            r#"
+from typing import TypeAlias
+
+def outer() -> None:
+    class Local: ...
+    Choice: TypeAlias = Local | int
+    def echo(value: Choice):
+        return value
+    echo(Local())
+"#,
+            " -> Choice",
+        ),
+    ] {
+        let (handles, state) =
+            mk_multi_file_state_assert_no_errors(&[("main", code)], Require::Exports);
+        let hints = state
+            .transaction()
+            .inlay_hints(&handles["main"], Default::default(), Default::default())
+            .unwrap();
+        let [hint] = hints.as_slice() else {
+            panic!("expected one hint for {code}");
+        };
+        let label: String = hint
+            .label_parts
+            .iter()
+            .map(|(text, _)| text.as_str())
+            .collect();
+        assert_eq!(label, expected_label, "label for {code}");
+        let edits = hint.edits.as_ref().expect("the hint is insertable");
+        assert_eq!(edits.annotation, expected_label, "annotation for {code}");
+        assert!(edits.imports.is_empty(), "imports for {code}");
+        let mut annotated = code.to_owned();
+        annotated.insert_str(usize::from(hint.position), &edits.annotation);
+        mk_multi_file_state_assert_no_errors(&[("main", &annotated)], Require::Exports);
+    }
+}
+
+#[test]
 fn test_constructor_inlay_hint() {
     let code = r#"
 x = int()
@@ -720,6 +930,94 @@ f = m.method
 f(1, "x")
 "#;
     assert_eq!(parameter_name_hint_labels(code, true), vec!["a= ", "b= "]);
+}
+
+#[test]
+fn test_parameter_name_hints_for_constructor_with_inherited_catch_all_new() {
+    let code = r#"
+from typing import Any, Self
+
+class Base:
+    def __new__(cls, *args: Any, **kwargs: Any) -> Self: ...
+
+class Foo(Base):
+    def __init__(self, x: int, y: str) -> None: ...
+
+Foo(1, "a")
+"#;
+    assert_eq!(parameter_name_hint_labels(code, true), vec!["x= ", "y= "]);
+}
+
+#[test]
+fn test_parameter_name_hints_leave_out_a_receiver_of_any_name() {
+    let code = r#"
+from typing import Self, overload
+
+class Foo:
+    def __init__(this, x: int) -> None: ...
+    def foo(this, x: int) -> None: ...
+    @overload
+    def bar(this, x: int) -> None: ...
+    @overload
+    def bar(this, x: str) -> None: ...
+    def bar(this, x) -> None: ...
+
+class Bar:
+    def __new__(klass, x: int) -> Self: ...
+
+foo = Foo(1)
+foo.foo(1)
+foo.bar(1)
+Bar(1)
+"#;
+    assert_eq!(parameter_name_hint_labels(code, false), vec!["x= "; 4]);
+}
+
+#[test]
+fn test_no_parameter_name_hints_when_the_overload_is_not_known() {
+    // The checker evaluates `cast` itself, so it doesn't choose an overload of the function.
+    let code = r#"
+from typing import cast
+
+cast(int, 1)
+"#;
+    assert_eq!(
+        parameter_name_hint_labels(code, false),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn test_parameter_name_hints_when_self_is_an_argument() {
+    // The first argument fills `self`, which gets no hint, and the second one fills `x`.
+    let code = r#"
+class Foo:
+    def foo(self, x: int) -> None: ...
+
+def bar(self: Foo, x: int) -> None: ...
+
+foo = Foo()
+Foo.foo(foo, 1)
+bar(foo, 1)
+"#;
+    let (handles, state) = mk_multi_file_state(&[("main", code)], Require::Exports, true);
+    let config = InlayHintConfig {
+        call_argument_names: AllOffPartial::All,
+        variable_types: false,
+        ..Default::default()
+    };
+    let hinted_arguments = state
+        .transaction()
+        .inlay_hints(handles.get("main").unwrap(), config, Default::default())
+        .unwrap()
+        .into_iter()
+        .map(|hint| {
+            let label: String = hint.label_parts.into_iter().map(|(text, _)| text).collect();
+            let argument = code[hint.position.to_usize()..].split([',', ')']).next();
+            format!("{label}{}", argument.unwrap())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(hinted_arguments, vec!["x= 1", "x= 1"]);
 }
 
 #[test]
@@ -1810,4 +2108,16 @@ zzz = f()
         .map(|(text, _)| text.as_str())
         .collect();
     assert_eq!(label, ": int");
+}
+
+// A call in a lambda default gets parameter-name hints, as it does elsewhere.
+#[test]
+fn test_parameter_name_hint_in_lambda_default() {
+    let code = r#"
+def foo(a: int) -> int:
+    return a
+
+g = lambda p=foo(1): p
+"#;
+    assert_eq!(parameter_name_hint_labels(code, true), vec!["a= "]);
 }

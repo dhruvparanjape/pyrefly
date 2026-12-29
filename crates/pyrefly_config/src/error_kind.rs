@@ -361,10 +361,12 @@ pub enum ErrorKind {
     InvalidTypeVar,
     /// An error caused by incorrect usage or definition of a TypeVarTuple.
     InvalidTypeVarTuple,
-    /// An error caused by a type variable being used in a position incompatible with its declared variance,
+    /// An error caused by a type variable being used in a position incompatible with its declared variance.
     InvalidVariance,
     /// A class's data fields make its declared variance invalid.
     InvalidVarianceDataField,
+    /// An invalid-variance error in `__init_subclass__`.
+    InvalidVarianceInitSubclass,
     /// Attempting to use `yield` in a way that is not allowed.
     /// e.g. `yield from` with something that's not an iterable.
     InvalidYield,
@@ -374,6 +376,9 @@ pub enum ErrorKind {
     /// appears after the first line of code, where it is silently inert. File-level
     /// suppressions are only honored in the preamble, at the top of the file.
     MisplacedIgnore,
+    /// A `# pyrefly: partial` directive appears after the first statement other than the module
+    /// docstring, or outside a shape-stub package, where it has no effect.
+    MisplacedPartial,
     /// An error caused by calling a function without all the required arguments.
     /// Should be used when we can name the specific arguments that are missing.
     MissingArgument,
@@ -587,6 +592,8 @@ pub enum ErrorKind {
     /// The runtime only checks that an attribute with that name is present, so the
     /// type checker must warn if the types are not compatible.
     UnsafeOverlap,
+    /// In-place `nn.Sequential` concatenation can leave aliases with stale shapes.
+    UnsafeSequentialMutation,
     /// Attempting to use a feature that is not yet supported.
     Unsupported,
     /// Attempting to `del` something that cannot be deleted
@@ -669,7 +676,9 @@ impl ErrorKind {
             | ErrorKind::BadOverrideExplicit
             | ErrorKind::BadOverrideMutableAttribute
             | ErrorKind::BadOverrideParamName => Some(ErrorKind::BadOverride),
-            ErrorKind::InvalidVarianceDataField => Some(ErrorKind::InvalidVariance),
+            ErrorKind::InvalidVarianceDataField | ErrorKind::InvalidVarianceInitSubclass => {
+                Some(ErrorKind::InvalidVariance)
+            }
             ErrorKind::ImplicitAnyAttribute
             | ErrorKind::ImplicitAnyEmptyContainer
             | ErrorKind::ImplicitAnyLambda
@@ -850,16 +859,18 @@ impl ErrorKind {
         matches!(self, ErrorKind::UnusedIgnore | ErrorKind::UnusedTypeIgnore)
     }
 
-    /// Diagnostics about ignore comments themselves. They cannot be silenced by
-    /// an ignore comment (only by their configured severity), so they must also
-    /// be excluded from automatic suppression-comment insertion — writing a
-    /// `# pyrefly: ignore[...]` for one would produce a comment that can never
-    /// take effect.
+    /// Diagnostics about ignore comments themselves, and misplaced `# pyrefly: partial`
+    /// directives, which a file-level suppression in a shape-stub file would otherwise hide.
+    /// They cannot be silenced by an ignore comment (only by their configured severity), so they
+    /// must also be excluded from automatic suppression-comment insertion — writing a
+    /// `# pyrefly: ignore[...]` for one would produce a comment that can never take effect.
     pub fn is_unsuppressable(self) -> bool {
         self.is_unused_ignore()
             || matches!(
                 self,
-                ErrorKind::InvalidIgnoreComment | ErrorKind::IgnoreWithoutCode
+                ErrorKind::InvalidIgnoreComment
+                    | ErrorKind::IgnoreWithoutCode
+                    | ErrorKind::MisplacedPartial
             )
     }
 

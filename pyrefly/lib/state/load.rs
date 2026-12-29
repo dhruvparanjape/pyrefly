@@ -15,7 +15,7 @@ use dupe::Dupe;
 use dupe::OptionDupedExt;
 use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_python::module::Module;
-use pyrefly_python::module_name::ModuleName;
+use pyrefly_python::module_key::ModuleKey;
 use pyrefly_python::module_path::ModulePath;
 use pyrefly_python::module_path::ModulePathDetails;
 use pyrefly_util::fs_anyhow;
@@ -36,6 +36,8 @@ use crate::state::state::TransactionTimingCounters;
 #[derive(Clone, Dupe, Debug, Eq, PartialEq)]
 pub enum FileContents {
     Source(Arc<String>),
+    /// IPython source that is not divided into cells, such as the input of a console.
+    IPython(Arc<String>),
     Notebook(Arc<Notebook>),
 }
 
@@ -52,6 +54,8 @@ pub(crate) enum LspFile {
     Source {
         contents: Arc<String>,
         language_id: Arc<str>,
+        /// Whether to parse `contents` as IPython rather than plain Python.
+        is_ipython: bool,
     },
     Notebook(Arc<LspNotebook>),
 }
@@ -65,16 +69,26 @@ impl LspFile {
         }
     }
 
-    pub(crate) fn from_source(source: String, language_id: String) -> Self {
+    pub(crate) fn from_source(source: String, language_id: String, is_ipython: bool) -> Self {
         Self::Source {
             contents: Arc::new(source),
             language_id: language_id.into(),
+            is_ipython,
         }
     }
 
     pub(crate) fn to_file_contents(&self) -> FileContents {
         match self {
-            Self::Source { contents, .. } => FileContents::Source(Arc::clone(contents)),
+            Self::Source {
+                contents,
+                is_ipython: true,
+                ..
+            } => FileContents::IPython(Arc::clone(contents)),
+            Self::Source {
+                contents,
+                is_ipython: false,
+                ..
+            } => FileContents::Source(Arc::clone(contents)),
             Self::Notebook(notebook) => {
                 FileContents::Notebook(Arc::clone(notebook.ruff_notebook()))
             }
@@ -162,17 +176,15 @@ impl Load {
     }
 
     pub(crate) fn load_from_data(
-        name: ModuleName,
-        path: ModulePath,
+        key: ModuleKey,
         error_style: ErrorStyle,
         file_contents: FileContents,
         self_error: Option<anyhow::Error>,
     ) -> Self {
         let module_info = match file_contents {
-            FileContents::Source(code) => Module::new(name, path, code),
-            FileContents::Notebook(notebook) => {
-                Module::new_notebook(name, path, Arc::clone(&notebook))
-            }
+            FileContents::Source(code) => Module::from_key(key, code),
+            FileContents::IPython(code) => Module::ipython_from_key(key, code),
+            FileContents::Notebook(notebook) => Module::notebook_from_key(key, notebook),
         };
         let load_errors = ErrorCollector::new(module_info.dupe(), error_style);
         if let Some(err) = self_error {
@@ -181,7 +193,8 @@ impl Load {
                     TextRange::default(),
                     ErrorKind::MissingImport,
                     format!(
-                        "Failed to load `{name}` from `{}`, got {err:#}",
+                        "Failed to load `{}` from `{}`, got {err:#}",
+                        module_info.name(),
                         module_info.path()
                     ),
                 )

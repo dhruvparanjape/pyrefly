@@ -10,7 +10,8 @@ use std::collections::HashSet;
 
 use dupe::Dupe;
 use pyrefly_build::handle::Handle;
-use pyrefly_python::short_identifier::ShortIdentifier;
+use pyrefly_graph::index::Idx;
+use pyrefly_python::ast::Ast;
 use pyrefly_types::display::LspDisplayMode;
 use pyrefly_types::types::Type;
 use ruff_python_ast::Expr;
@@ -158,13 +159,46 @@ struct FixtureParamAnnotationEdit {
     import_edits: Vec<(TextSize, String)>,
 }
 
+/// The fixtures of a module that the binder bound, with their solved return types.
+fn fixtures_with_return_types<'a>(
+    transaction: &Transaction<'_>,
+    handle: &Handle,
+    ast: &'a ModModule,
+) -> Vec<(&'a StmtFunctionDef, Type)> {
+    let Some(answers) = transaction.get_answers(handle) else {
+        return Vec::new();
+    };
+    let bindings = answers.bindings();
+    let aliases = PytestAliases::collect(ast);
+    let mut functions = Vec::new();
+    collect_fixture_functions(&ast.body, &mut functions);
+    functions.retain(|func| is_pytest_fixture_function(func, &aliases));
+    if functions.is_empty() {
+        return Vec::new();
+    }
+    let return_types: HashMap<TextRange, Idx<Key>> = bindings
+        .keys::<Key>()
+        .filter_map(|idx| match bindings.idx_to_key(idx) {
+            Key::ReturnType(name) => Some((name.range(), idx)),
+            _ => None,
+        })
+        .collect();
+    functions
+        .into_iter()
+        .filter_map(|func| {
+            let ty = answers.get_type_at(*return_types.get(&func.name.range)?)?;
+            Some((func, ty))
+        })
+        .collect()
+}
+
+/// The type to annotate `func` with, given its solved return type `ty`.
 fn fixture_return_type(
     transaction: &Transaction<'_>,
     handle: &Handle,
     func: &StmtFunctionDef,
+    mut ty: Type,
 ) -> Option<Type> {
-    let return_key = Key::ReturnType(ShortIdentifier::new(&func.name));
-    let mut ty = transaction.get_type(handle, &return_key)?;
     if func.is_async
         && let Some(Some((_, _, return_ty))) =
             transaction.ad_hoc_solve(handle, "pytest_fixture_unwrap_coroutine", |solver| {
@@ -193,17 +227,26 @@ fn fixture_types_for_module(transaction: &Transaction<'_>, handle: &Handle) -> H
     let Some(ast) = transaction.get_ast(handle) else {
         return HashMap::new();
     };
-    let aliases = PytestAliases::collect(&ast);
-    let mut fixture_functions = Vec::new();
-    collect_fixture_functions(&ast.body, &mut fixture_functions);
     let mut fixtures = HashMap::new();
-    for func in fixture_functions {
-        if !is_pytest_fixture_function(func, &aliases) {
-            continue;
-        }
-        let Some(ty) = fixture_return_type(transaction, handle, func) else {
+    for (func, ty) in fixtures_with_return_types(transaction, handle, &ast) {
+        let Some(mut ty) = fixture_return_type(transaction, handle, func, ty) else {
             continue;
         };
+        // Pytest injects the yielded value only when the fixture itself is a generator.
+        if Ast::body_contains_yield(&func.body) {
+            let Some(Some(yield_ty)) =
+                transaction.ad_hoc_solve(handle, "pytest_fixture_yield_type", |solver| {
+                    if func.is_async {
+                        solver.unwrap_async_iterable(&ty)
+                    } else {
+                        solver.unwrap_iterable(&ty)
+                    }
+                })
+            else {
+                continue;
+            };
+            ty = yield_ty;
+        }
         let rendered =
             ty.as_lsp_string(&transaction.type_env(handle), LspDisplayMode::SignatureHelp);
         if should_skip_annotation(&rendered, &ty) {
@@ -277,19 +320,12 @@ pub(crate) fn pytest_fixture_type_annotation_code_actions(
     let ast = transaction.get_ast(handle)?;
     let module_info = transaction.get_module_info(handle)?;
     let module_contents = module_info.contents();
-    let aliases = PytestAliases::collect(&ast);
-    let mut fixture_functions = Vec::new();
-    collect_fixture_functions(&ast.body, &mut fixture_functions);
-
     let mut candidates = Vec::new();
-    for func in fixture_functions {
+    for (func, ty) in fixtures_with_return_types(transaction, handle, &ast) {
         if func.returns.is_some() {
             continue;
         }
-        if !is_pytest_fixture_function(func, &aliases) {
-            continue;
-        }
-        let Some(ty) = fixture_return_type(transaction, handle, func) else {
+        let Some(ty) = fixture_return_type(transaction, handle, func, ty) else {
             continue;
         };
         let rendered =
@@ -314,10 +350,6 @@ pub(crate) fn pytest_fixture_type_annotation_code_actions(
             insert_text,
             import_edits,
         });
-    }
-
-    if candidates.is_empty() {
-        return None;
     }
 
     let module = module_info.dupe();
@@ -375,6 +407,16 @@ pub(crate) fn pytest_fixture_type_annotation_code_actions(
         });
     }
 
+    let mut test_functions = Vec::new();
+    collect_test_functions(&ast.body, None, &mut test_functions);
+    if !test_functions.iter().any(|func| {
+        func.parameters
+            .iter()
+            .any(|param| param.name().range().contains_range(selection))
+    }) {
+        return (!actions.is_empty()).then_some(actions);
+    }
+
     let mut fixture_types = fixture_types_for_module(transaction, handle);
     for conftest_handle in pytest_conftest_handles(transaction, handle, FindPreference::default()) {
         let conftest_types = fixture_types_for_module(transaction, &conftest_handle);
@@ -383,8 +425,6 @@ pub(crate) fn pytest_fixture_type_annotation_code_actions(
         }
     }
 
-    let mut test_functions = Vec::new();
-    collect_test_functions(&ast.body, None, &mut test_functions);
     let mut fixture_param_candidates = Vec::new();
     for func in &test_functions {
         for param in func.parameters.iter() {

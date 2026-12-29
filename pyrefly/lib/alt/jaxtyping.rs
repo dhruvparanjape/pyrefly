@@ -267,9 +267,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     fn binding_origin(&self, mut idx: Idx<Key>) -> &Binding {
         for _ in 0..16 {
             match self.bindings().get(idx) {
-                Binding::Forward(inner)
-                | Binding::PromoteForward(inner)
-                | Binding::ForwardToFirstUse(inner) => idx = *inner,
+                binding if let Some(inner) = binding.forward_target() => idx = inner,
                 binding => return binding,
             }
         }
@@ -347,7 +345,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // meaning and the array shape stays gradual.
         self.bindings()
             .shape_declarations
-            .contains(range, ShapeDeclarationKind::Jaxtyping)
+            .contains(range, ShapeDeclarationKind::Jaxtyping, || {
+                self.bindings().enclosing_class_statement(range)
+            })
             .then_some(())?;
         let base_head = match &xs[0] {
             Expr::Subscript(subscript) => subscript.value.as_ref(),
@@ -411,7 +411,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     .filter(|(_, (param, arg))| {
                         param.kind() == QuantifiedKind::TypeVar
                             && matches!(
-                                param.restriction(self),
+                                &*param.restriction(self),
                                 Restriction::Bound(Type::IntTuple(_))
                             )
                             && (matches!(arg, Type::Any(AnyStyle::Explicit | AnyStyle::Implicit))
@@ -584,6 +584,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             range,
             ShapeDeclarationKind::Jaxtyping,
             name,
+            || self.bindings().enclosing_class_statement(range),
         );
         let Some(declared) = declared else {
             return self.error(
@@ -613,7 +614,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 format!("`{name}` is used as {used} but declared as {declared_as}"),
             );
         }
-        Type::Quantified(Box::new(declared.clone()))
+        Type::Quantified(declared.clone())
     }
 }
 

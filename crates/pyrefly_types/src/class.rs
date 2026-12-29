@@ -405,6 +405,9 @@ pub struct ClassDef {
 }
 
 impl ClassDef {
+    /// `replaced_by_overlay` is whether the class is in the module beneath a partial shape-stub file
+    /// that defines the class's name. The two modules share a name, so only the partial file's
+    /// definition is the known class.
     pub fn new(
         qname: QName,
         path_index: u32,
@@ -412,8 +415,9 @@ impl ClassDef {
         is_protocol: bool,
         deprecation: Option<Box<Deprecation>>,
         has_decorators: bool,
+        replaced_by_overlay: bool,
     ) -> Self {
-        let known = if qname.parent().is_toplevel() {
+        let known = if qname.parent().is_toplevel() && !replaced_by_overlay {
             KnownClass::lookup(qname.module_name(), qname.id().as_str())
         } else {
             None
@@ -628,28 +632,31 @@ assert_bytes!(ClassType, 24);
 
 /// A Django specialization of a class instance, made where the instance is constructed.
 ///
-/// A manager bound to a model resolves generated members against its queryset. A many-to-many
-/// manager accepts the target model's primary key type where the stubs accept `int` in place of
-/// model instances. A custom manager or queryset uses its effective base for inherited members
-/// and nominal upcasts. A model field keeps the read, assignment and override types that its
-/// declaration in the model implies. Type traversal and substitution include this data, and
-/// instance binding preserves it when replacing `Self`. Explicit method return types stand
-/// alone: neither their model nor their row is rebound to the manager's model.
+/// A manager bound to a model resolves generated members against its queryset. A related manager
+/// built from a relation access forwards members from its target model's default manager, and a
+/// many-to-many manager also accepts the target model's primary key type where the stubs accept
+/// `int` in place of model instances. A custom manager or queryset uses its effective base for
+/// inherited members and nominal upcasts. A model field keeps the read, assignment and override
+/// types that its declaration in the model implies. Type traversal and substitution include this
+/// data, and instance binding preserves it when replacing `Self`. Explicit method return types
+/// stand alone: neither their model nor their row is rebound to the manager's model.
 #[derive(Debug, Clone, Copy)]
 pub enum DjangoSpecialization<'a> {
     /// The queryset of a `django.db.models.manager.Manager`. It is bound to a model on a
     /// model's manager, and unbound on a manager class that `from_queryset` returns.
     Queryset(&'a ClassType),
-    /// The primary key type of the target model of a many-to-many manager.
-    TargetPkType(&'a Type),
+    /// A `RelatedManager` or `ManyRelatedManager` built from its target model's default manager,
+    /// optionally carrying the target model's primary key type for many-to-many methods.
+    DefaultRelatedManager { target_pk_type: Option<&'a Type> },
     /// The effective base of a strict subclass of a Django manager or queryset.
     EffectiveBase(&'a ClassType),
     /// The types of a model field: what reading it from a model instance gives, what assigning
-    /// it accepts, and what an override in a subclass must accept.
+    /// it accepts, what an override in a subclass must accept, and what a query returns.
     Field {
         get_type: &'a Type,
         set_type: &'a Type,
         override_type: &'a Type,
+        query_type: &'a Type,
     },
     /// Expression sources, an explicit output type and a default. `None` marks an absent
     /// output type or default. All expressions store their sources as a tuple.
@@ -716,18 +723,28 @@ impl ClassType {
         )
     }
 
-    /// Attach the primary key type of a many-to-many manager's target model. Only
-    /// `ManyRelatedManager` itself carries one.
-    pub fn with_django_target_pk_type(self, pk_type: Type) -> Self {
+    /// Mark a related manager as built from its target model's default manager, optionally
+    /// attaching the target model's primary key type on `ManyRelatedManager`.
+    pub fn with_django_default_related_manager(self, pk_type: Option<Type>) -> Self {
         assert!(
-            self.is(KnownClass::DjangoManyRelatedManager),
-            "only `ManyRelatedManager` carries a Django target primary key type"
+            self.is(KnownClass::DjangoRelatedManager)
+                || self.is(KnownClass::DjangoManyRelatedManager),
+            "only `RelatedManager` and `ManyRelatedManager` carry a Django default related manager specialization"
         );
-        Self(
-            self.0,
-            self.1
-                .with_specialization(SpecializationKind::TargetPkType, [pk_type]),
-        )
+        let targs = match pk_type {
+            Some(pk_type) => {
+                assert!(
+                    self.is(KnownClass::DjangoManyRelatedManager),
+                    "only `ManyRelatedManager` carries a Django target primary key type"
+                );
+                self.1
+                    .with_specialization(SpecializationKind::DefaultRelatedManagerWithPk, [pk_type])
+            }
+            None => self
+                .1
+                .with_specialization(SpecializationKind::DefaultRelatedManager, []),
+        };
+        Self(self.0, targs)
     }
 
     /// Attach the effective base of a strict subclass of a Django manager or queryset.
@@ -766,14 +783,24 @@ impl ClassType {
 
     /// Attach the types of a model field. The caller checks that the class inherits from
     /// Django's `Field`, which needs the class's MRO.
-    pub fn with_django_field(self, get_type: Type, set_type: Type, override_type: Type) -> Self {
-        Self(
-            self.0,
-            self.1.with_specialization(
+    pub fn with_django_field(
+        self,
+        get_type: Type,
+        set_type: Type,
+        override_type: Type,
+        query_type: Option<Type>,
+    ) -> Self {
+        let targs = match query_type {
+            Some(query_type) => self.1.with_specialization(
+                SpecializationKind::FileField,
+                [get_type, set_type, override_type, query_type],
+            ),
+            None => self.1.with_specialization(
                 SpecializationKind::Field,
                 [get_type, set_type, override_type],
             ),
-        )
+        };
+        Self(self.0, targs)
     }
 
     /// Attach additional, guaranteed read-write instance fields. This specialization does not

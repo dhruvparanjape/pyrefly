@@ -132,6 +132,8 @@ use crate::binding::binding::Key;
 use crate::binding::binding::KeyClassMetadata;
 use crate::binding::binding::KeyYield;
 use crate::binding::binding::KeyYieldFrom;
+use crate::binding::binding::LambdaParamId;
+use crate::binding::bindings::Bindings;
 use crate::binding::narrow::AtomicNarrowOp;
 use crate::binding::narrow::int_from_slice;
 use crate::binding::shape_type::ShapeCommentMode;
@@ -162,6 +164,16 @@ struct CachedArgument {
     errors: ModuleDiagnostics,
     hint_errors: ModuleDiagnostics,
     traces: Option<TraceSideEffects>,
+    /// The contextual types that the inference gave the parameters of the argument's lambdas.
+    lambda_types: Vec<(LambdaParamId, Type)>,
+}
+
+/// Add the parameters of the lambdas in `x` to `params`.
+fn collect_lambda_params(bindings: &Bindings, x: &Expr, params: &mut Vec<LambdaParamId>) {
+    if let Expr::Lambda(lambda) = x {
+        params.extend(bindings.lambda_param_ids(lambda));
+    }
+    x.recurse(&mut |child: &Expr| collect_lambda_params(bindings, child, params));
 }
 
 enum PreparedExprCall<'a> {
@@ -740,16 +752,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     /// Only known builtin implementations use the standard format mini-language.
     fn uses_custom_or_unknown_format(&self, ty: &Type) -> bool {
-        let cls = match ty {
-            Type::ClassType(cls) | Type::SelfType(cls) => cls,
-            Type::Literal(lit) => lit.value.general_class_type(self.stdlib),
-            _ => return false,
+        let Some(cls) = ty.general_class_type(self) else {
+            return false;
         };
         let mro = self.get_mro_for_class(cls.class_object());
         if !mro.linearization_complete() || self.extends_any(cls.class_object()) {
             return true;
         }
-        once(cls)
+        once(&*cls)
             .chain(mro.ancestors_no_object())
             .find(|ancestor| {
                 self.get_field_from_current_class_only(ancestor.class_object(), &dunder::FORMAT)
@@ -904,7 +914,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    /// Shares successful inference under the same closed hint, excluding first-use state.
+    /// Shares inference under the same closed hint, excluding first-use state.
     fn expr_infer_argument(
         &self,
         x: &Expr,
@@ -934,6 +944,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             if let Some(traces) = &cached.traces {
                 self.trace_state().replay_traces(traces);
             }
+            for (id, ty) in &cached.lambda_types {
+                self.set_lambda_param_type(*id, ty.clone());
+            }
             return cached.ty.clone();
         }
         let local_errors = self.error_collector();
@@ -942,10 +955,18 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let (ty, traces) = self.trace_state().capture_traces(|| {
             self.expr_infer_impl(x, local_hint, &local_errors, type_form_context)
         });
+        let mut lambda_params = Vec::new();
+        collect_lambda_params(self.bindings(), x, &mut lambda_params);
+        let lambda_types = self
+            .snapshot_lambda_param_types(&lambda_params)
+            .into_iter()
+            .filter_map(|(id, ty)| Some((id, self.solver().expand(ty?, self))))
+            .collect::<Vec<_>>();
         if !ty.has_facets()
             && !ty.ty().may_contain_placeholder_var()
-            && !local_errors.has_hard()
-            && !local_hint_errors.has_hard()
+            && !lambda_types
+                .iter()
+                .any(|(_, ty)| ty.may_contain_placeholder_var())
             && cache.outcomes.borrow().len() < MAX_HINT_WIDTH
         {
             let cached = CachedArgument {
@@ -953,6 +974,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 errors: local_errors.finish(),
                 hint_errors: local_hint_errors.finish(),
                 traces,
+                lambda_types,
             };
             cached.errors.replay(errors);
             if let Some(errors) = hint.as_ref().and_then(HintRef::errors) {
@@ -1035,9 +1057,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         // already been checked.
                         check_deprecation = false;
                     }
+                    if let Some(context) = type_form_context
+                        && let Type::ClassDef(class) = base.ty()
+                        && let Some(lookup) =
+                            self.try_type_lookup_subscript(*class, x, context, errors)
+                    {
+                        TypeInfo::of_ty(lookup)
                     // A qualifier like `NotRequired[int]` is a legal runtime value, which
                     // typeshed types as `object`.
-                    if type_form_context.is_none()
+                    } else if type_form_context.is_none()
                         && let Type::Type(inner) = base.ty()
                         && matches!(
                             **inner,
@@ -1108,7 +1136,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if Ast::is_synthesized_empty_name(x) {
             TypeInfo::of_ty(self.heap.mk_any_error())
         } else {
-            let mut result = self.get_read(ShortIdentifier::expr_name(x)).clone();
+            let read = self.read_entry(ShortIdentifier::expr_name(x));
+            let mut result = self.get_idx(read.target).clone();
             if type_form_context.is_some()
                 && let Some(fallback) = self.class_scope_fallback(result.ty(), x.range)
             {
@@ -1162,8 +1191,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 }
             }
             // Complements PromoteForward for seeded captures.
-            if self.bindings().should_promote_at_range(x.range) {
-                result.map_ty(|ty| ty.promote_shallow(self.stdlib))
+            if read.promote {
+                result.map_ty(|ty| ty.promote_captured_read(self.stdlib))
             } else {
                 result
             }
@@ -1420,13 +1449,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                                 hint.and_then(|hint| hint.errors().map(|_| callable_errors)),
                             )
                         });
-                        let ret = self.expr_infer_impl_helper(
-                            &lambda.body,
-                            return_hint,
-                            callable_errors,
-                            None,
-                            None,
-                        );
+                        let ret = self
+                            .expr_infer_impl(&lambda.body, return_hint, callable_errors, None)
+                            .into_ty();
                         match ret {
                             Type::Any(AnyStyle::Implicit) => {
                                 self.error(
@@ -1436,7 +1461,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                                     "The return type of this lambda is unknown; it is inferred as an implicit `Any`".to_owned(),
                                 );
                             }
-                            Type::Any(AnyStyle::Error | AnyStyle::MissingImport) => self.error_unknown_from_error(
+                            Type::Any(style) if style.is_error() => self.error_unknown_from_error(
                                 callable_errors,
                                 lambda.body.range(),
                                 lambda.body.range(),
@@ -1493,15 +1518,31 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     |callable| callable,
                 )
             }
-            Expr::Tuple(x) => self.tuple_infer(x, hint, errors),
+            // A single tuple or bare variable needs no branch selection. In dict([...]),
+            // snapshotting either hint for each pair copies all previously collected bounds.
+            Expr::Tuple(x)
+                if hint.is_some_and(|h| matches!(h.types(), [Type::Tuple(_) | Type::Var(_)])) =>
+            {
+                self.tuple_infer(x, hint, errors)
+            }
+            Expr::Tuple(x) => self.infer_with_decomposed_hint(
+                hint,
+                errors,
+                |hint| matches!(hint, Type::Tuple(_)).then(|| hint.clone()),
+                |tuple_hint, hint, errors| {
+                    let hint = HintRef::with_ty_opt(hint, tuple_hint.as_ref()).or(hint);
+                    self.tuple_infer(x, hint, errors)
+                },
+            ),
             Expr::List(x) => {
                 if let Some(projected) = self.project_shape_list_literal(x, hint, errors) {
                     projected
                 } else {
                     self.infer_with_decomposed_hint(
                         hint,
+                        errors,
                         |hint| self.decompose_list(hint),
-                        |elt_hint, hint| {
+                        |elt_hint, hint, errors| {
                             self.list_literal_infer(x, elt_hint, hint, errors, iteration_element)
                         },
                     )
@@ -1512,8 +1553,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
             Expr::Set(x) => self.infer_with_decomposed_hint(
                 hint,
+                errors,
                 |hint| self.decompose_set(hint),
-                |elem_hint, hint| {
+                |elem_hint, hint, errors| {
                     if x.is_empty() {
                         let elem_ty = elem_hint.unwrap_or_else(|| {
                             self.solver()
@@ -1536,8 +1578,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             ),
             Expr::ListComp(x) => self.infer_with_decomposed_hint(
                 hint,
+                errors,
                 |hint| self.decompose_list(hint),
-                |elem_hint, hint| {
+                |elem_hint, hint, errors| {
                     self.ifs_infer(&x.generators, errors);
                     let elem_tys = self.elts_infer(
                         slice::from_ref(&x.elt),
@@ -1552,8 +1595,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             ),
             Expr::SetComp(x) => self.infer_with_decomposed_hint(
                 hint,
+                errors,
                 |hint| self.decompose_set(hint),
-                |elem_hint, hint| {
+                |elem_hint, hint, errors| {
                     self.ifs_infer(&x.generators, errors);
                     let elem_tys = self.elts_infer(
                         slice::from_ref(&x.elt),
@@ -1568,8 +1612,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             ),
             Expr::DictComp(x) => self.infer_with_decomposed_hint(
                 hint,
+                errors,
                 |hint| self.decompose_dict(hint),
-                |decomposed_hints, hint| {
+                |decomposed_hints, hint, errors| {
                     let (key_hint_ty, value_hint_ty) = decomposed_hints.unwrap_or_default();
                     let key_hint = key_hint_ty.as_ref().and_then(|key_hint| {
                         hint.as_ref()
@@ -1625,8 +1670,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             ),
             Expr::Generator(x) => self.infer_with_decomposed_hint(
                 hint,
+                errors,
                 |hint| self.decompose_generator(hint).map(|(y, _, _)| y),
-                |yield_hint, hint| {
+                |yield_hint, hint, errors| {
                     self.ifs_infer(&x.generators, errors);
                     let yield_hint = HintRef::with_ty_opt(hint, yield_hint.as_ref());
                     let yield_ty = if x.elt.is_starred_expr() {
@@ -1763,7 +1809,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 self.specialize(&self.stdlib.slice_class_object(), elts, x.range(), errors)
             }
             Expr::IpyEscapeCommand(x) => {
-                if self.module().is_notebook() {
+                if self.module().source_type().is_ipynb() {
                     self.heap.mk_any_implicit()
                 } else {
                     self.error(
@@ -2306,11 +2352,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             match elt {
                 Expr::Starred(ExprStarred { value, .. }) => {
                     let ty = self.expr_infer(value, errors);
-                    // Unpacking a `NamedTuple` uses its underlying tuple's elements; the
-                    // iterable fallback below would only recover their joined type.
-                    let ty = if let Type::ClassType(cls) | Type::SelfType(cls) = &ty
-                        && !self.has_named_tuple_iter_override(cls)
-                        && let Some(tuple) = self.as_tuple(cls)
+                    // Unpacking a tuple subclass, such as a `NamedTuple`, uses its underlying tuple's
+                    // elements unless it overrides `__iter__`; the fallback below would only recover
+                    // their joined type.
+                    let ty = if let Some(cls) = ty.general_class_type(self)
+                        && let Some(tuple) = self.as_tuple(&cls)
+                        && !self.has_tuple_iter_override(&cls)
                     {
                         self.heap.mk_tuple(tuple)
                     } else {
@@ -2335,7 +2382,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             hint_ts_iter.nth(usize::MAX);
                         }
                         _ => {
-                            if let Some(iterable_ty) = self.unwrap_iterable(&ty) {
+                            if let Some(iterable_ty) = self.unwrap_iteration(&ty) {
                                 if !unbounded.is_empty() {
                                     unbounded
                                         .push(self.heap.mk_unbounded_tuple(self.unions(suffix)));
@@ -2624,6 +2671,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     ) -> Type {
         self.infer_with_decomposed_hint(
             hint,
+            errors,
             |hint| {
                 // A partial union member carries no structural information for dict decomposition.
                 // The lone-bare-partial case is handled later when deciding whether to form an
@@ -2633,7 +2681,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 }
                 self.decompose_dict(hint)
             },
-            |decomposed_hints, hint| {
+            |decomposed_hints, hint, errors| {
                 let (key_hint, value_hint) = decomposed_hints.unwrap_or_default();
                 self.dict_items_infer_inner(
                     range,
@@ -3155,7 +3203,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 t = self.force_for_narrowing(&t, value.range(), errors);
                 self.check_implicit_bool(&t, value.range(), errors);
             }
-            if i < last_index && should_shortcircuit(&t, value.range()) {
+            // An operand whose value the configuration decides, such as `sys.platform == "win32"`,
+            // can short-circuit the operation without having a literal type. As in binding, the
+            // operands after it never run, so they are not checked, and the operand only
+            // contributes the values that short-circuit.
+            let decided =
+                i < last_index && self.bindings().sys_info().evaluate_bool(value) == Some(target);
+            if decided {
+                t = self.atomic_narrow(&t, &result_narrow, value.range(), errors);
+            }
+            if i < last_index && (decided || should_shortcircuit(&t, value.range())) {
                 t_acc = self.union(t_acc, t);
                 break;
             }
@@ -3278,7 +3335,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     ),
                 );
             }
-            Type::Any(AnyStyle::Error | AnyStyle::MissingImport) if from_error_here => self
+            Type::Any(style) if style.is_error() && from_error_here => self
                 .error_unknown_from_error(
                     errors,
                     x.attr.range,
@@ -3314,7 +3371,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         errors: &ErrorCollector,
         context: Option<&dyn Fn() -> ErrorContext>,
     ) -> TypeInfo {
-        TypeInfo::at_facet(base, &FacetKind::Attribute(attr_name.clone()), || {
+        let facet = FacetKind::Attribute(attr_name.clone());
+        if self.current().tracing_enabled() && base.type_at_facet(&facet).is_some() {
+            self.record_narrowed_property_getter(base.ty(), attr_name, range);
+        }
+        TypeInfo::at_facet(base, &facet, || {
             self.attr_infer_for_type(base.ty(), attr_name, range, errors, context)
         })
     }
@@ -3328,7 +3389,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         errors: &ErrorCollector,
     ) -> TypeInfo {
         if let Some(idx) = int_from_slice(slice) {
-            TypeInfo::at_facet(base, &FacetKind::Index(idx), || {
+            self.index_at_facet(base, &FacetKind::Index(idx), slice, errors, || {
                 self.subscript_infer_for_type_with_key_present(
                     base.ty(),
                     slice,
@@ -3393,7 +3454,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 type_form_context,
             ))
         } else {
-            TypeInfo::at_facet(base, &facet, || {
+            self.index_at_facet(base, &facet, slice, errors, || {
                 self.subscript_infer_for_type_with_key_present(
                     base.ty(),
                     slice,
@@ -3404,6 +3465,29 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 )
             })
         }
+    }
+
+    /// The value of `base` at `facet`, the facet that the index `slice` names. `fallback`
+    /// computes it from the type of `base`, inferring `slice` as it does. A narrowed facet answers
+    /// without calling `fallback`, so `slice` is inferred here instead, to record its type like
+    /// any other expression.
+    fn index_at_facet(
+        &self,
+        base: &TypeInfo,
+        facet: &FacetKind,
+        slice: &Expr,
+        errors: &ErrorCollector,
+        fallback: impl Fn() -> Type,
+    ) -> TypeInfo {
+        let fallback_ran = Cell::new(false);
+        let value = TypeInfo::at_facet(base, facet, || {
+            fallback_ran.set(true);
+            fallback()
+        });
+        if !fallback_ran.get() {
+            self.expr_infer(slice, errors);
+        }
+        value
     }
 
     /// When interpreted as static types (as opposed to when accounting for runtime
@@ -3628,10 +3712,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     ) -> Vec<Type> {
         let star_hint = LazyCell::new(|| {
             elt_hint.map(|hint| {
-                Type::union(
-                    hint.types()
-                        .map(|hint| self.heap.mk_class_type(self.stdlib.iterable(hint.clone()))),
-                )
+                self.heap
+                    .mk_class_type(self.stdlib.iterable(Type::union(hint.types().to_vec())))
             })
         });
         let mut iteration_types = iteration_element.map(|_| Vec::with_capacity(elts.len()));
@@ -3644,18 +3726,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 } else {
                     (self.expr_infer_with_hint(value, hint, errors), None)
                 };
-                let unpacked_ty = self.promote_with_hint(
-                    unpacked_ty,
-                    value.range(),
-                    hint,
-                    HintCoercion::BestEffort,
-                );
-                if let Some(iterable_ty) = self.unwrap_iterable(&unpacked_ty) {
+                if let Some(iterable_ty) = self.unwrap_iteration(&unpacked_ty) {
                     self.observe_iteration_element(
                         observed.as_ref().unwrap_or(&iterable_ty),
                         iteration_types.as_mut(),
                     );
-                    iterable_ty
+                    self.promote_with_hint(
+                        iterable_ty,
+                        value.range(),
+                        elt_hint,
+                        HintCoercion::BestEffort,
+                    )
                 } else {
                     let ty = self.error(
                         errors,
@@ -3686,20 +3767,19 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     fn is_enum_class_type(&self, ty: &Type) -> bool {
         match ty {
-            Type::ClassType(cls) | Type::SelfType(cls) => {
-                self.has_superclass(cls.class_object(), self.stdlib.enum_class().class_object())
-            }
             Type::Union(f) => f
                 .members
                 .iter()
                 .all(|variant| self.is_enum_class_type(variant)),
             Type::Intersect(f) => f.0.iter().any(|conjunct| self.is_enum_class_type(conjunct)),
-            _ => false,
+            _ => ty.general_class_type(self).is_some_and(|cls| {
+                self.has_superclass(cls.class_object(), self.stdlib.enum_class().class_object())
+            }),
         }
     }
 
     fn is_restricted_to_enum_class_def_type(&self, quantified: &Quantified) -> bool {
-        match quantified.restriction(self) {
+        match &*quantified.restriction(self) {
             Restriction::Unrestricted => false,
             Restriction::Bound(bound) => self.is_enum_class_type(bound),
             Restriction::Constraints(constraints) => {
@@ -3848,7 +3928,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
             _ => None,
         });
-        self.distribute_over_union(target.base, |base| {
+        self.distribute_over_union_or_never(target.base, |base| {
             let mut base = base.clone();
             if let Type::Var(v) = base {
                 base = self.solver().force_var(v, self);
@@ -3871,7 +3951,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     let mut failures = Vec::new();
                     for member in specialized {
                         let snapshot = self.solver().snapshot_reachable_vars(&roots);
-                        let member_errors = if matches!(index_ty, Type::Any(AnyStyle::Error | AnyStyle::MissingImport)) {
+                        let member_errors = if index_ty.is_error() {
                             self.error_swallower()
                         } else {
                             self.error_collector()
@@ -4126,39 +4206,28 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     type_form_context,
                     errors,
                 ),
-                Type::Type(f) if matches!(&*f, Type::Quantified(q) if q.is_type_var()) => {
+                Type::Type(f)
+                    if matches!(&*f, Type::Quantified(q) if q.is_type_var() && self.is_restricted_to_enum_class_def_type(q)) =>
+                {
                     // Repeated match because pattern guards cannot move out of bindings.
                     let Type::Quantified(quantified) = *f else {
                         unreachable!("guarded by matches! above")
                     };
-                    let quantified = *quantified;
-                    let base_display_ty =
-                        self.heap.mk_type_of(self.heap.mk_quantified(quantified.clone()));
-                    if self.is_restricted_to_enum_class_def_type(&quantified) {
-                        if self.is_subset_eq(
-                            &self.expr_check(slice, None, errors),
-                            &self.heap.mk_class_type(self.stdlib.str().clone()),
-                        ) {
-                            quantified.to_type(self.heap)
-                        } else {
-                            self.error(
-                                errors,
-                                slice.range(),
-                                ErrorKind::BadIndex,
-                                format!(
-                                    "Enum type `{}` can only be indexed by strings",
-                                    self.display(base_display_ty)
-                                ),
-                            )
-                        }
+                    if self.is_subset_eq(
+                        &self.expr_check(slice, None, errors),
+                        &self.heap.mk_class_type(self.stdlib.str().clone()),
+                    ) {
+                        quantified.to_type(self.heap)
                     } else {
                         self.error(
                             errors,
-                            range,
-                            ErrorKind::UnsupportedOperation,
+                            slice.range(),
+                            ErrorKind::BadIndex,
                             format!(
-                                "`{}` is not subscriptable",
-                                self.display(base_display_ty)
+                                "Enum type `{}` can only be indexed by strings",
+                                self.display(
+                                    self.heap.mk_type_of(self.heap.mk_quantified(quantified))
+                                )
                             ),
                         )
                     }
@@ -4192,6 +4261,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         errors,
                     )
                 }
+                // As in `class_subscript_infer`, a generic class takes type arguments.
+                Type::Type(ref inner)
+                    if !matches!(&**inner, Type::ClassType(cls) if !cls.targs().is_empty())
+                        && let Some(result) =
+                            self.call_class_getitem(&base, slice, range, errors) =>
+                {
+                    result
+                }
                 Type::Tuple(ref tuple) => self.infer_tuple_subscript(
                     tuple.clone(),
                     slice,
@@ -4208,7 +4285,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     errors,
                     Some(&|| ErrorContext::Index(self.for_display(base.clone()))),
                 ),
-                Type::Any(style) => Type::Any(style),
+                base @ (Type::Any(_) | Type::Never(_)) => {
+                    // The result is the base whatever the index is, but the index is still an
+                    // ordinary expression whose errors must be reported.
+                    LazyCell::force(&slice_ty);
+                    base
+                }
                 Type::Literal(ref lit) if let Lit::Bytes(ref bytes) = lit.value => self.subscript_bytes_literal(
                     bytes,
                     slice,
@@ -4217,6 +4299,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     Some(&|| ErrorContext::Index(self.for_display(base.clone()))),
                 ),
                 Type::LiteralString(_) if xs.len() <= 3 => {
+                    LazyCell::force(&slice_ty);
                     // We could have a more precise type here, but this matches Pyright.
                     self.heap.mk_class_type(self.stdlib.str().clone())
                 }
@@ -4461,7 +4544,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     aliases,
                 ),
                 Type::Quantified(ref q) if q.is_type_var() && q.restriction(self).is_restricted() => {
-                    match q.restriction(self) {
+                    match &*q.restriction(self) {
                         Restriction::Bound(bound) => self
                             .subscript_infer_for_type_with_key_present_inner(
                                 SubscriptTarget {
@@ -4561,12 +4644,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         result
                     }
                 }
-                t => self.error(
-                    errors,
-                    range,
-                    ErrorKind::UnsupportedOperation,
-                    format!("`{}` is not subscriptable", self.display(t)),
-                ),
+                t => {
+                    LazyCell::force(&slice_ty);
+                    self.error(
+                        errors,
+                        range,
+                        ErrorKind::UnsupportedOperation,
+                        format!("`{}` is not subscriptable", self.display(t)),
+                    )
+                }
             }
         })
     }
@@ -5121,6 +5207,43 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .mk_type_of(self.specialize(cls, vec![target_ty], range, errors))
     }
 
+    /// Subscript the class object `class_ty` with its `__class_getitem__`, or the `__getitem__` of
+    /// its metaclass, if it has either.
+    fn call_class_getitem(
+        &self,
+        class_ty: &Type,
+        slice: &Expr,
+        range: TextRange,
+        errors: &ErrorCollector,
+    ) -> Option<Type> {
+        let args = [CallArg::expr(slice)];
+        let context = || ErrorContext::Index(self.for_display(class_ty.clone()));
+        // TODO(stroxler): Add a new API, similar to `type_of_attr_get` but returning a
+        // LookupResult or an Optional type, that we could use here to avoid the double lookup.
+        if self.has_attr(class_ty, &dunder::CLASS_GETITEM) {
+            Some(self.call_method_or_error(
+                class_ty,
+                &dunder::CLASS_GETITEM,
+                range,
+                &args,
+                &[],
+                errors,
+                Some(&context),
+            ))
+        } else {
+            self.call_magic_dunder_method(
+                class_ty,
+                &dunder::GETITEM,
+                range,
+                &args,
+                &[],
+                errors,
+                Some(&context),
+                true,
+            )
+        }
+    }
+
     fn class_subscript_infer(
         &self,
         cls: &Class,
@@ -5139,41 +5262,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 let metadata = self.get_metadata_for_class(cls);
                 !metadata.has_base_any() && !metadata.is_new_type()
             };
-        let class_getitem_result = if allow_dunder_lookup {
-            let class_ty = self.heap.mk_class_def(cls.dupe());
-            // TODO(stroxler): Add a new API, similar to `type_of_attr_get` but returning a
-            // LookupResult or an Optional type, that we could use here to avoid the double lookup.
-            if self.has_attr(&class_ty, &dunder::CLASS_GETITEM) {
-                Some(self.call_method_or_error(
-                    &class_ty,
-                    &dunder::CLASS_GETITEM,
-                    range,
-                    &[CallArg::expr(slice)],
-                    &[],
-                    errors,
-                    Some(&|| ErrorContext::Index(self.for_display(class_ty.clone()))),
-                ))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let metaclass_getitem_result = if class_getitem_result.is_none() && allow_dunder_lookup {
-            self.call_magic_dunder_method(
-                &class_ty,
-                &dunder::GETITEM,
-                range,
-                &[CallArg::expr(slice)],
-                &[],
-                errors,
-                Some(&|| ErrorContext::Index(self.for_display(class_ty.clone()))),
-                true,
-            )
-        } else {
-            None
-        };
-        if let Some(result) = class_getitem_result.or(metaclass_getitem_result) {
+        if allow_dunder_lookup
+            && let Some(result) = self.call_class_getitem(&class_ty, slice, range, errors)
+        {
             result
         } else {
             let targs = self.parse_class_type_args(cls, xs.iter(), type_form_context, errors);

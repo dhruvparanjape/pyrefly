@@ -66,24 +66,19 @@ ERROR `list[int]` is not assignable to `list[str]` [bad-assignment]
 ## Snippet with multiple errors
 
 ```scrut
-$ $PYREFLY snippet "def foo(x: str) -> int: return len(x); y: str = foo(42)"
-ERROR Function declared to return `int`, but one or more paths are missing an explicit `return` [bad-return]
- --> snippet:1:20
-  |
-1 | def foo(x: str) -> int: return len(x); y: str = foo(42)
-  |                    ^^^
+$ $PYREFLY snippet $'def foo(x: str) -> int: return len(x)\ny: str = foo(42)'
 ERROR `int` is not assignable to `str` [bad-assignment]
- --> snippet:1:49
+ --> snippet:2:10
   |
-1 | def foo(x: str) -> int: return len(x); y: str = foo(42)
-  |                                           ---   ^^^^^^^
-  |                                           |
-  |                                           declared type
+2 | y: str = foo(42)
+  |    ---   ^^^^^^^
+  |    |
+  |    declared type
 ERROR Argument `Literal[42]` is not assignable to parameter `x` with type `str` in function `foo` [bad-argument-type]
- --> snippet:1:53
+ --> snippet:2:14
   |
-1 | def foo(x: str) -> int: return len(x); y: str = foo(42)
-  |                                                     ^^
+2 | y: str = foo(42)
+  |              ^^
 [1]
 ```
 
@@ -157,6 +152,7 @@ $ $PYREFLY snippet "x: int = 'hello'" --output-format=code-climate
 
 ```scrut {output_stream: stderr}
 $ echo "python_version = \"3.11\"" > pyrefly.toml && $PYREFLY snippet "x: int = 42" --config pyrefly.toml
+ WARN *Pyrefly selected `*` from PATH.* (glob)
  INFO 0 errors
 [0]
 ```
@@ -170,6 +166,7 @@ is passed, `pyrefly snippet` should discover and use it — the same way
 ```scrut {output_stream: stderr}
 $ echo 'errors = { bad-assignment = false }' > $TMPDIR/pyrefly.toml && cd $TMPDIR && \
 > $PYREFLY snippet "x: int = 'hello'"
+ WARN *Pyrefly selected `*` from PATH.* (glob)
  INFO 0 errors
 [0]
 ```
@@ -187,8 +184,8 @@ Usage: pyrefly snippet [OPTIONS] <CODE>
 ## Main help shows snippet command
 
 ```scrut
-$ $PYREFLY --help | grep "snippet"
-  snippet      Check a Python code snippet
+$ $PYREFLY --help | grep -E '^ +snippet +' | tr -s ' '
+ snippet Check a Python code snippet
 [0]
 ```
 
