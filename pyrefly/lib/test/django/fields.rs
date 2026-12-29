@@ -1391,3 +1391,28 @@ def update(record: Record) -> None:
     record.value = 1
 "#,
 );
+
+// A custom field's own type parameters keep what the constructor call solves them to, even when
+// its `__init__` names a parameter `to` like a relationship field does.
+django_testcase!(
+    test_custom_field_constructor_type_parameter,
+    r#"
+from typing import Generic, TypeVar, assert_type
+
+from django.db import models
+
+T = TypeVar("T")
+
+class CodecField(models.CharField[str, str], Generic[T]):
+    def __init__(self, to: T) -> None:
+        super().__init__(max_length=20)
+        self.to = to
+
+class Book(models.Model):
+    code = CodecField(int)
+
+assert_type(CodecField(int), CodecField[type[int]])
+assert_type(Book.code.field.to, type[int])
+assert_type(Book.code.field.to("42"), int)
+"#,
+);
