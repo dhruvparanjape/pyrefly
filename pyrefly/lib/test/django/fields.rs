@@ -207,6 +207,37 @@ assert_type(Book.objects.aggregate(latest=models.Max("subtitle"))["latest"], str
 "#,
 );
 
+// https://github.com/pyrefly-org/pyrefly/issues/5975
+django_testcase!(
+    bug = "A nullable non-generic field subclass reads as its base's default, not `str | None`",
+    test_non_generic_field_subclass_null,
+    r#"
+from typing import TypeVar, assert_type
+
+from django.db import models
+
+_ST_Title_contra = TypeVar("_ST_Title_contra", contravariant=True, default=str | int)
+_GT_Title_co = TypeVar("_GT_Title_co", covariant=True, default=str)
+
+class TitleField(models.Field[_ST_Title_contra, _GT_Title_co]): ...
+
+class TruncatingTitleField(TitleField):
+    pass
+
+class Transaction(models.Model):
+    plain = TitleField(null=True)
+    custom = TruncatingTitleField(null=True)
+
+def update(transaction: Transaction) -> None:
+    transaction.custom = None
+
+assert_type(Transaction().plain, str | None)
+assert_type(Transaction().custom, str)
+assert_type(Transaction.plain.field.value_from_object(Transaction()), str | None)
+assert_type(Transaction.custom.field.value_from_object(Transaction()), str)
+"#,
+);
+
 // https://github.com/pyrefly-org/pyrefly/issues/5907
 // A file field reads as a file object on an instance, even when `null=True` and the database
 // holds `NULL`, while queries see the stored path. django-stubs 6.1.3 declares the first in
