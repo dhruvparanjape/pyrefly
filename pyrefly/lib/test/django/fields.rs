@@ -209,7 +209,6 @@ assert_type(Book.objects.aggregate(latest=models.Max("subtitle"))["latest"], str
 
 // https://github.com/pyrefly-org/pyrefly/issues/5975
 django_testcase!(
-    bug = "A nullable non-generic field subclass reads as its base's default, not `str | None`",
     test_non_generic_field_subclass_null,
     r#"
 from typing import TypeVar, assert_type
@@ -232,9 +231,9 @@ def update(transaction: Transaction) -> None:
     transaction.custom = None
 
 assert_type(Transaction().plain, str | None)
-assert_type(Transaction().custom, str)
+assert_type(Transaction().custom, str | None)
 assert_type(Transaction.plain.field.value_from_object(Transaction()), str | None)
-assert_type(Transaction.custom.field.value_from_object(Transaction()), str)
+assert_type(Transaction.custom.field.value_from_object(Transaction()), str | None)
 "#,
 );
 

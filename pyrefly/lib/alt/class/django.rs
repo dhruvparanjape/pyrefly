@@ -1815,24 +1815,42 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 override_type,
                 ..
             } => {
-                if name == &dunder::GET {
-                    if let Some(field) = self.get_class_member(cls.class_object(), name) {
-                        // The stub's `__get__` declares what a model instance reads. Facts the
-                        // stub cannot express, such as `null=True` or the target's primary key
-                        // type on a many-to-many manager, narrow that type and so replace it.
-                        let mut attr =
-                            self.as_instance_attribute(name, &field, &Instance::of_class(cls));
-                        if let ClassAttribute::ReadWrite { read_type, .. } = &mut attr {
-                            read_type.transform_toplevel_callable_signatures(|signature, _| {
-                                if matches!(signature.get_positional_param(1), Some(Type::ClassType(instance))
-                                    if instance.is(KnownClass::DjangoModel))
-                                    && self.is_subset_eq(get_type, &signature.ret)
-                                {
-                                    signature.ret = get_type.clone();
-                                }
-                            });
-                        }
-                        return Some(attr);
+                let Some(member) =
+                    self.get_class_member_with_defining_class(cls.class_object(), name)
+                else {
+                    // Stubs that declare no descriptor methods on `Field` get them from the
+                    // field's types.
+                    if name == &dunder::SET {
+                        let mut metadata =
+                            FuncMetadata::method(self, cls.class_object(), dunder::SET);
+                        metadata.flags.descriptor_setter =
+                            Some(Box::new(DescriptorSetterMetadata {
+                                read_type: get_type.clone(),
+                                override_type: override_type.clone(),
+                            }));
+                        let method = self.heap.mk_function(Function {
+                            signature: Callable::list(
+                                ParamList::new(vec![
+                                    self.class_self_param(cls.class_object(), false),
+                                    Param::PosOnly(
+                                        None,
+                                        self.heap.mk_any_explicit(),
+                                        Required::Required,
+                                    ),
+                                    Param::PosOnly(None, set_type.clone(), Required::Required),
+                                ]),
+                                self.heap.mk_none(),
+                            ),
+                            metadata,
+                        });
+                        return Some(self.as_instance_attribute(
+                            name,
+                            &ClassField::new_synthesized(method),
+                            &Instance::of_class(cls),
+                        ));
+                    }
+                    if name != &dunder::GET {
+                        return None;
                     }
                     let metadata = FuncMetadata::method(self, cls.class_object(), dunder::GET);
                     let signatures = vec1![
@@ -1867,31 +1885,58 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         })),
                         &Instance::of_class(cls),
                     ));
+                };
+                // The members that `Field` declares, such as `__get__` and `value_from_object`,
+                // use its type parameters, so they bind against a `Field` base that carries the
+                // field's types. A subclass that passes no type arguments to its base would
+                // otherwise see that base's defaults.
+                if member.defining_class.is(KnownClass::DjangoField)
+                    && let Some(mut base) = self.django_known_base(cls, KnownClass::DjangoField)
+                    && let Some(field) = self.get_class_member(base.class_object(), name)
+                    && let [set_arg, get_arg] = base.targs_mut().as_mut()
+                {
+                    *set_arg = set_type.clone();
+                    *get_arg = get_type.clone();
+                    let mut attr = self.as_instance_attribute(
+                        name,
+                        &field,
+                        &Instance::of_protocol(&base, self.heap.mk_class_type(cls.clone())),
+                    );
+                    // Assignment narrowing and override checks read these from the setter.
+                    if name == &dunder::SET
+                        && let ClassAttribute::ReadWrite { read_type, .. } = &mut attr
+                        && let Some(metadata) = read_type.toplevel_func_metadata_mut()
+                    {
+                        metadata.flags.descriptor_setter =
+                            Some(Box::new(DescriptorSetterMetadata {
+                                read_type: get_type.clone(),
+                                override_type: override_type.clone(),
+                            }));
+                    }
+                    return Some(attr);
                 }
-                if name != &dunder::SET {
+                if name != &dunder::GET {
                     return None;
                 }
-                let mut metadata = FuncMetadata::method(self, cls.class_object(), dunder::SET);
-                metadata.flags.descriptor_setter = Some(Box::new(DescriptorSetterMetadata {
-                    read_type: get_type.clone(),
-                    override_type: override_type.clone(),
-                }));
-                let method = self.heap.mk_function(Function {
-                    signature: Callable::list(
-                        ParamList::new(vec![
-                            self.class_self_param(cls.class_object(), false),
-                            Param::PosOnly(None, self.heap.mk_any_explicit(), Required::Required),
-                            Param::PosOnly(None, set_type.clone(), Required::Required),
-                        ]),
-                        self.heap.mk_none(),
-                    ),
-                    metadata,
-                });
-                Some(self.as_instance_attribute(
+                // A file or relationship field declares its own `__get__`. Facts its stub cannot
+                // express, such as the target's primary key type on a many-to-many manager,
+                // narrow that type and so replace it.
+                let mut attr = self.as_instance_attribute(
                     name,
-                    &ClassField::new_synthesized(method),
+                    member.value.as_ref(),
                     &Instance::of_class(cls),
-                ))
+                );
+                if let ClassAttribute::ReadWrite { read_type, .. } = &mut attr {
+                    read_type.transform_toplevel_callable_signatures(|signature, _| {
+                        if matches!(signature.get_positional_param(1), Some(Type::ClassType(instance))
+                            if instance.is(KnownClass::DjangoModel))
+                            && self.is_subset_eq(get_type, &signature.ret)
+                        {
+                            signature.ret = get_type.clone();
+                        }
+                    });
+                }
+                Some(attr)
             }
             DjangoSpecialization::Queryset(queryset) => {
                 // A manager that no model receives binds its queryset to its own model argument.
