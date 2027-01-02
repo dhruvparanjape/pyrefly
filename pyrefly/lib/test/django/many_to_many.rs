@@ -129,3 +129,70 @@ assert_type(Book.authors, ManyToManyDescriptor[Author, Authorship])
 assert_type(Book().authors, ManyRelatedManager[Author, Authorship])
 "#,
 );
+
+// A `through` argument that is not a literal model name contributes the model that its value is an
+// instance of, and the stub's default when it is not a model class.
+django_testcase!(
+    test_through_expression,
+    r#"
+from typing import Any, assert_type
+
+from django.db import models
+from django.db.models.fields.related_descriptors import ManyRelatedManager, ManyToManyDescriptor
+
+class Author(models.Model): ...
+
+class Authorship(models.Model):
+    book = models.ForeignKey("Book", on_delete=models.CASCADE)
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+def authorship() -> type[Authorship]: ...
+def dynamic() -> Any: ...
+
+alias = authorship()
+label = "Authorship"
+
+class Book(models.Model):
+    call = models.ManyToManyField(Author, through=authorship(), related_name="call")
+    variable = models.ManyToManyField(Author, through=alias, related_name="variable")
+    dynamic = models.ManyToManyField(Author, through=dynamic(), related_name="dynamic")
+    constant = models.ManyToManyField(Author, through=label, related_name="constant")
+    none = models.ManyToManyField(Author, through=None, related_name="none")
+
+assert_type(Book.call, ManyToManyDescriptor[Author, Authorship])
+assert_type(Book().call, ManyRelatedManager[Author, Authorship])
+assert_type(Author().call, ManyRelatedManager[Book, Authorship])
+assert_type(Book.variable, ManyToManyDescriptor[Author, Authorship])
+assert_type(Book().variable, ManyRelatedManager[Author, Authorship])
+assert_type(Author().variable, ManyRelatedManager[Book, Authorship])
+assert_type(Book.dynamic, ManyToManyDescriptor[Author, Any])
+assert_type(Book().dynamic, ManyRelatedManager[Author, Any])
+assert_type(Author().dynamic, ManyRelatedManager[Book, Any])
+assert_type(Book.constant, ManyToManyDescriptor[Author])
+assert_type(Book().constant, ManyRelatedManager[Author])
+assert_type(Book().none, ManyRelatedManager[Author])
+"#,
+);
+
+// An annotation supplies the field's models itself.
+django_testcase!(
+    test_through_annotation,
+    r#"
+from typing import Any, assert_type
+
+from django.db import models
+from django.db.models.fields.related_descriptors import ManyRelatedManager, ManyToManyDescriptor
+
+class Author(models.Model): ...
+
+def dynamic() -> Any: ...
+
+class Book(models.Model):
+    authors: models.ManyToManyField[Author, "Authorship"] = models.ManyToManyField(Author, through=dynamic())
+
+class Authorship(models.Model): ...
+
+assert_type(Book.authors, ManyToManyDescriptor[Author, Authorship])
+assert_type(Book().authors, ManyRelatedManager[Author, Authorship])
+"#,
+);
